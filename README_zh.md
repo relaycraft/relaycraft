@@ -9,6 +9,7 @@
   <img src="https://img.shields.io/github/stars/relaycraft/relaycraft?style=for-the-badge&logo=github&color=blue" alt="stars">
   <img src="https://img.shields.io/github/downloads/relaycraft/relaycraft/total?style=for-the-badge&logo=github&color=success" alt="downloads">
   <img src="https://img.shields.io/github/license/relaycraft/relaycraft?style=for-the-badge&color=orange&v=1" alt="license">
+  <a href="https://deepwiki.com/relaycraft/relaycraft"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
 </p>
 
 <p align="center">
