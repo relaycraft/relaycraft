@@ -3,7 +3,12 @@ import { useAIStore } from "../../stores/aiStore";
 import type { CommandAction, CommandRoutingLayer } from "../../stores/commandStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useUIStore } from "../../stores/uiStore";
-import type { AIContextBudgetProfile, AIContextOptions, AIMessage } from "../../types/ai";
+import type {
+  AIContextBudgetProfile,
+  AIContextOptions,
+  AIMessage,
+  TranslateFn,
+} from "../../types/ai";
 import { Logger } from "../logger";
 import { buildAIContext } from "./context";
 import { classifyAIError } from "./errorClassifier";
@@ -223,7 +228,7 @@ function matchLocalCommand(
   input: string,
   cleanInput: string,
   cleanInputLower: string,
-  translate: (key: string, options?: any) => string,
+  translate: TranslateFn,
 ): CommandAction | null {
   if (cleanInputLower === "/ai-metrics") {
     return {
@@ -320,13 +325,12 @@ function matchLocalCommand(
 export async function dispatchCommand(
   input: string,
   context?: any,
-  t?: (key: string, options?: any) => string,
+  t?: TranslateFn,
   onChunk?: (content: string) => void,
   signal?: AbortSignal,
 ): Promise<CommandAction> {
   const language = useSettingsStore.getState().config.language;
-  const translate =
-    t ?? ((key: string, options?: Record<string, unknown>) => i18n.t(key, options) as string);
+  const translate: TranslateFn = t ?? i18n.t;
   const cleanInput = input.trim();
   const cleanInputLower = cleanInput.toLowerCase();
 

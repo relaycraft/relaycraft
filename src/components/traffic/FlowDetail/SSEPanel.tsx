@@ -1,4 +1,5 @@
 import { motion } from "framer-motion";
+import type { TFunction } from "i18next";
 import { Activity, ChevronDown, ChevronUp, RefreshCw, Wifi } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import type { VirtuosoHandle } from "react-virtuoso";
@@ -14,7 +15,7 @@ const SSE_MAX_PREVIEW_CHARS = 2000;
 const SSE_ID_PREVIEW_CHARS = 96;
 
 interface SSEPanelProps {
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: TFunction;
   flow: Flow;
   /** Keep mounted (polling + filter state preserved) but visually hidden. */
   hidden?: boolean;
