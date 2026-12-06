@@ -1,4 +1,5 @@
 import { motion } from "framer-motion";
+import type { TFunction } from "i18next";
 import { Activity, ArrowDown, ArrowUp, RefreshCw, RotateCw, Wifi } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { VirtuosoHandle } from "react-virtuoso";
@@ -16,7 +17,7 @@ const WS_MAX_PREVIEW_CHARS = 2000;
 export type WsDirectionFilter = "all" | "client" | "server";
 
 interface WSMessagesPanelProps {
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: TFunction;
   flow: Flow;
   /** Currently active FlowDetail tab; panel stays mounted (state preserved) but hidden unless "messages". */
   activeTab: string;

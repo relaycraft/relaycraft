@@ -1,4 +1,8 @@
-export type TranslateFn = (key: string, options?: Record<string, unknown>) => string;
+import type { TFunction } from "i18next";
+
+// i18next 27 overloads `t` with a required options tuple, so a handwritten
+// `(key, options?) => string` is no longer a valid target for `useTranslation().t`.
+export type TranslateFn = TFunction;
 
 export type AIContextBudgetProfile =
   | "default"
