@@ -63,7 +63,7 @@ rstest = "0.29"
 pem = "4.0.0"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_UI_Shell",
