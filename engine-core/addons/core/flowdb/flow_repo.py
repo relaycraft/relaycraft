@@ -365,10 +365,10 @@ def get_indices(
         if since_id:
             query = """
                 SELECT * FROM flow_indices
-                WHERE session_id = ? AND (msg_ts > ? OR (msg_ts = ? AND id > ?))
+                WHERE session_id = ? AND (msg_ts, id) > (?, ?)
                 ORDER BY msg_ts ASC, id ASC
             """
-            params = [session_id, since, since, since_id]
+            params = [session_id, since, since_id]
         else:
             query = """
                 SELECT * FROM flow_indices

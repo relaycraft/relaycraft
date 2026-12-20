@@ -76,6 +76,61 @@ class TestHttpHandlersSmoke(unittest.TestCase):
             handle_realtime_routes(monitor, flow, "relay_poll", _FakeResponse, _safe_json_default)
             self.assertEqual(flow.response.status_code, 500)
 
+    def test_relay_poll_passes_cursor_and_preserves_it_on_empty_page(self):
+        monitor = _make_monitor()
+        monitor.db.drain_notifications.return_value = []
+
+        with patch("core.http_handlers.realtime.get_indices", return_value=[]) as query:
+            flow = _make_flow(
+                query={
+                    "since": "5.5",
+                    "since_id": "flow-a",
+                    "session_id": "s1",
+                    "limit": "2",
+                }
+            )
+            handled = handle_realtime_routes(
+                monitor, flow, "relay_poll", _FakeResponse, _safe_json_default
+            )
+            self.assertTrue(handled)
+            self.assertEqual(flow.response.status_code, 200)
+            query.assert_called_once_with(
+                monitor.db,
+                session_id="s1",
+                since=5.5,
+                limit=2,
+                since_id="flow-a",
+            )
+            body = json.loads(flow.response.content.decode("utf-8"))
+            self.assertEqual(body["indices"], [])
+            self.assertEqual(body["server_ts"], 5.5)
+            self.assertEqual(body["server_id"], "flow-a")
+            self.assertEqual(body["notifications"], [])
+
+    def test_relay_poll_without_cursor_keeps_default_contract(self):
+        monitor = _make_monitor()
+        monitor.db.drain_notifications.return_value = []
+
+        with patch(
+            "core.http_handlers.realtime.get_indices",
+            return_value=[{"id": "f0", "msg_ts": 0, "hits": []}],
+        ) as query:
+            flow = _make_flow(query={"since": "0"})
+            handle_realtime_routes(
+                monitor, flow, "relay_poll", _FakeResponse, _safe_json_default
+            )
+            query.assert_called_once_with(
+                monitor.db,
+                session_id=None,
+                since=0.0,
+                limit=10000,
+                since_id=None,
+            )
+            body = json.loads(flow.response.content.decode("utf-8"))
+            self.assertEqual(body["server_ts"], 0)
+            self.assertEqual(body["server_id"], "f0")
+            self.assertEqual(body["indices"][0]["id"], "f0")
+
     def test_relay_detail_success_and_exception(self):
         with patch("core.http_handlers.realtime.get_detail", return_value={"id": "f1"}):
             monitor = _make_monitor()
