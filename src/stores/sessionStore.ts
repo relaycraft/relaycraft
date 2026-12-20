@@ -53,6 +53,14 @@ interface SessionStore {
   clearSession: (sessionId?: string) => Promise<void>;
 }
 
+function reportExport(successKey: string, incompleteFlows = 0) {
+  if (incompleteFlows > 0) {
+    notify.warning(i18next.t("session.export_incomplete", { count: incompleteFlows }));
+  } else {
+    notify.success(i18next.t(successKey));
+  }
+}
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   currentSession: null,
   loading: false,
@@ -342,9 +350,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       };
       set({ currentSession: session });
 
-      notify.success(i18next.t("session.save.success"));
+      reportExport("session.save.success", result.incompleteFlows);
     } catch (error) {
       Logger.error("Failed to save session:", error);
+      notify.error(i18next.t("session.export_failed"));
     } finally {
       set({ loading: false });
     }
@@ -461,9 +470,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         throw new Error("Export failed");
       }
 
-      notify.success(i18next.t("session.export_har_success"));
+      reportExport("session.export_har_success", result.incompleteFlows);
     } catch (error) {
       Logger.error("Failed to export HAR:", error);
+      notify.error(i18next.t("session.export_failed"));
     } finally {
       set({ loading: false });
     }

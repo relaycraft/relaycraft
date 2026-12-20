@@ -7,37 +7,12 @@ import time
 from pathlib import Path
 from typing import Dict, List
 
+from .body_storage import restore_bodies
+
 
 def _restore_flow(db, conn, row, compressed_bodies) -> Dict:
     flow_data = json.loads(row["data"])
-    flow_id = row["id"]
-    for ref, body_type in (
-        (row["request_body_ref"], "request"),
-        (row["response_body_ref"], "response"),
-    ):
-        if not ref or ref == "inline":
-            continue
-
-        if body_type == "request":
-            container = flow_data.get("request") or {}
-            body_data = container.get("postData")
-        else:
-            container = flow_data.get("response") or {}
-            body_data = container.get("content")
-        if not isinstance(body_data, dict):
-            raise ValueError(f"Missing {body_type} body container for flow {flow_id}")
-
-        body = db._load_body(
-            conn,
-            flow_id,
-            row["session_id"],
-            ref,
-            body_type,
-            compressed_bodies,
-        )
-        if body is None:
-            raise ValueError(f"Unavailable {body_type} body for flow {flow_id}: {ref}")
-        body_data["text"] = body
+    restore_bodies(db, conn, row, flow_data, compressed_bodies, strict=True)
     return flow_data
 
 
@@ -48,6 +23,8 @@ def _iter_flows(db, session_id: str = None, batch_size: int = 200):
 
     with db._lock:
         conn = db._get_conn()
+        if not conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
+            raise ValueError("Session not found")
         cursor_ts = None
         cursor_id = None
         while True:
@@ -60,11 +37,11 @@ def _iter_flows(db, session_id: str = None, batch_size: int = 200):
             rows = conn.execute(
                 f"""
                 SELECT
-                    fd.id, fd.session_id, fd.data,
+                    fi.id, fi.session_id, fd.data,
                     fd.request_body_ref, fd.response_body_ref, fi.msg_ts
-                FROM flow_details fd
-                JOIN flow_indices fi ON fi.id = fd.id
-                WHERE fd.session_id = ? {cursor_clause}
+                FROM flow_indices fi
+                LEFT JOIN flow_details fd ON fd.id = fi.id AND fd.session_id = fi.session_id
+                WHERE fi.session_id = ? {cursor_clause}
                 ORDER BY fi.msg_ts ASC, fi.id ASC
                 LIMIT ?
                 """,
@@ -73,20 +50,23 @@ def _iter_flows(db, session_id: str = None, batch_size: int = 200):
             if not rows:
                 break
 
-            flow_ids = [row["id"] for row in rows]
-            placeholders = ",".join("?" for _ in flow_ids)
-            body_rows = conn.execute(
-                f"""
-                SELECT flow_id, type, data FROM flow_bodies
-                WHERE session_id = ? AND flow_id IN ({placeholders})
-                """,
-                [session_id, *flow_ids],
-            ).fetchall()
-            compressed_bodies = {
-                (row["flow_id"], row["type"]): row["data"] for row in body_rows
-            }
+            flow_ids = [
+                row["id"] for row in rows
+                if "compressed" in (row["request_body_ref"], row["response_body_ref"])
+            ]
+            compressed_bodies = {}
+            if flow_ids:
+                placeholders = ",".join("?" for _ in flow_ids)
+                for body in conn.execute(
+                    f"SELECT flow_id, type, data FROM flow_bodies "
+                    f"WHERE session_id = ? AND flow_id IN ({placeholders})",
+                    [session_id, *flow_ids],
+                ):
+                    compressed_bodies.setdefault(body["flow_id"], {})[body["type"]] = body["data"]
             for row in rows:
-                yield _restore_flow(db, conn, row, compressed_bodies)
+                if row["data"] is None:
+                    raise RuntimeError(f"Missing detail for flow {row['id']}")
+                yield _restore_flow(db, conn, row, compressed_bodies.get(row["id"]))
 
             cursor_ts = rows[-1]["msg_ts"]
             cursor_id = rows[-1]["id"]
@@ -164,6 +144,7 @@ def export_to_file_iter(
                     temp_file.write(header[:-1] + ',"flows":[')
 
                 current = 0
+                incomplete = 0
                 for flow_data in _iter_flows(
                     db, session_id=session_id, batch_size=batch_size
                 ):
@@ -171,6 +152,8 @@ def export_to_file_iter(
                         temp_file.write(",")
                     temp_file.write(json.dumps(flow_data, ensure_ascii=False))
                     current += 1
+                    if any((flow_data.get(side) or {}).get("_bodyStatus") for side in ("request", "response")):
+                        incomplete += 1
                     if progress_callback and current % 1000 == 0:
                         progress_callback(current, total)
 
@@ -184,6 +167,7 @@ def export_to_file_iter(
                 progress_callback(total, total)
             os.replace(temp_path, target)
             temp_path = None
+            return incomplete
     finally:
         if temp_file is not None and not temp_file.closed:
             temp_file.close()

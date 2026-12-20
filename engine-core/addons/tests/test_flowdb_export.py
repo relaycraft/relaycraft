@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import sqlite3
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -133,7 +135,9 @@ class TestFlowDbExport(unittest.TestCase):
             by_id["compressed"]["request"]["postData"]["text"], "request-" * 3000
         )
         self.assertEqual(by_id["external"]["response"]["content"]["text"], "B" * (1024 * 1024))
-        self.assertIn("Body not persisted", by_id["skipped"]["response"]["content"]["text"])
+        self.assertEqual(by_id["skipped"]["response"]["content"]["text"], "")
+        self.assertEqual(by_id["skipped"]["response"]["_bodyStatus"], "skipped")
+        self.assertTrue(by_id["skipped"]["_rc"]["bodyTruncated"])
 
         relay = self._export(
             "mixed.relay",
@@ -169,6 +173,19 @@ class TestFlowDbExport(unittest.TestCase):
                 original["response"]["content"]["text"],
             )
 
+            if original["id"] == "skipped":
+                self.assertEqual(restored["response"]["_bodyStatus"], "skipped")
+
+    def test_compressed_batch_is_loaded_once(self):
+        for i in range(20):
+            store_flow(self.db, _flow(str(i), "x" * 12000, "y" * 12000), self.session_id)
+        queries = []
+        self.conn.set_trace_callback(queries.append)
+        result = self._export("compressed.relay")
+        self.conn.set_trace_callback(None)
+        self.assertEqual(len(result["flows"]), 20)
+        self.assertEqual(sum("FROM flow_bodies" in q for q in queries), 1)
+
     def test_missing_file_fails_without_replacing_existing_target(self):
         store_flow(self.db, _flow("missing", "", "B" * (1024 * 1024)), self.session_id)
         ref = self.conn.execute(
@@ -177,6 +194,10 @@ class TestFlowDbExport(unittest.TestCase):
         os.unlink(os.path.join(self.body_dir, self.session_id, ref[5:]))
         with self.assertRaisesRegex(ValueError, "Unavailable response body"):
             get_all_flows(self.db, self.session_id)
+
+        detail = get_detail(self.db, "missing")
+        self.assertEqual(detail["response"]["_bodyStatus"], "missing")
+        self.assertEqual(detail["response"]["content"]["text"], "")
 
         for format in ("har", "session"):
             with self.subTest(format=format):
@@ -209,6 +230,42 @@ class TestFlowDbExport(unittest.TestCase):
             )
         with open(target, "rb") as file:
             self.assertEqual(file.read(), b"keep")
+
+    def test_missing_detail_never_becomes_a_partial_success(self):
+        for flow_id in ("present", "lost"):
+            store_flow(self.db, _flow(flow_id, "", "body"), self.session_id)
+        with self.conn:
+            self.conn.execute("DELETE FROM flow_details WHERE id = 'lost'")
+        with self.assertRaisesRegex(RuntimeError, "Missing detail"):
+            get_all_flows(self.db, self.session_id)
+        with self.assertRaisesRegex(RuntimeError, "Missing detail"):
+            self._export("lost.har", format="har", batch_size=1)
+
+    def test_deleted_session_cannot_replace_a_backup_with_an_empty_export(self):
+        self.assertEqual(self._export("empty.relay")["flows"], [])
+        with self.conn:
+            self.conn.execute("DELETE FROM sessions WHERE id = ?", (self.session_id,))
+        target = Path(self.tmpdir.name) / "saved.relay"
+        target.write_bytes(b"original")
+        with self.assertRaisesRegex(ValueError, "Session not found"):
+            self._export(target.name)
+        self.assertEqual(target.read_bytes(), b"original")
+        with self.assertRaisesRegex(ValueError, "Session not found"):
+            get_all_flows(self.db, self.session_id)
+
+    def test_disk_full_at_sync_preserves_previous_exports(self):
+        store_flow(self.db, _flow("saved", "a", "b"), self.session_id)
+        for fmt in ("session", "har"):
+            with self.subTest(format=fmt):
+                target = Path(self.tmpdir.name) / "saved"
+                target.write_bytes(b"original")
+                error = OSError(errno.ENOSPC, "No space left on device")
+                with patch.object(export_module.os, "fsync", side_effect=error):
+                    with self.assertRaises(OSError) as failure:
+                        self._export(target.name, format=fmt)
+                self.assertEqual(failure.exception.errno, errno.ENOSPC)
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(list(target.parent.glob("*.tmp")), [])
 
     def test_replace_failure_preserves_target_and_removes_temporary_file(self):
         store_flow(self.db, _flow("replace", "", "complete"), self.session_id)

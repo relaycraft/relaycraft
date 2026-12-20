@@ -236,7 +236,7 @@ class TestHttpHandlersSmoke(unittest.TestCase):
             with self.subTest(route=route):
                 monitor = _make_monitor()
                 flow = _make_flow(query={"path": "/tmp/test-export", "session_id": "s1"})
-                with patch("core.http_handlers.data.export_to_file_iter") as export:
+                with patch("core.http_handlers.data.export_to_file_iter", return_value=0) as export:
                     handled = handle_data_routes(
                         monitor, flow, route, _FakeResponse, _safe_json_default
                     )

@@ -3,6 +3,7 @@
 import gzip
 import os
 import uuid
+import zlib
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -49,7 +50,7 @@ def process_body(
     filepath = session_dir / filename
     temp_path = session_dir / f".{filename}.tmp"
     try:
-        with gzip.open(temp_path, "wt", encoding="utf-8") as f:
+        with gzip.open(temp_path, "wt", encoding="utf-8", newline="") as f:
             f.write(body)
         os.replace(temp_path, filepath)
     except Exception:
@@ -106,12 +107,49 @@ def load_body(
         filepath = Path(body_dir) / session_id / filename
 
         if filepath.exists():
-            with gzip.open(filepath, "rt", encoding="utf-8") as f:
+            with gzip.open(filepath, "rt", encoding="utf-8", newline="") as f:
                 return f.read()
         return None
 
-    if ref.startswith("skipped:"):
-        size = int(ref.split(":")[1])
-        return f"<Body not persisted (too large: {size // 1024 // 1024}MB)>"
-
     return None
+
+
+def restore_bodies(db, conn, row, flow, compressed, *, strict=False):
+    """Use reference metadata, never the payload text, to identify missing bodies."""
+    request = row["request_body_ref"]
+    response = row["response_body_ref"]
+    shared = request and request.startswith("file:") and request == response
+    for direction, key, ref in (
+        ("request", "postData", request), ("response", "content", response)
+    ):
+        if not ref or ref == "inline":
+            continue
+        message = flow.get(direction) or {}
+        container = message.get(key)
+        if not isinstance(container, dict):
+            raise ValueError(f"Missing {direction} body container for flow {row['id']}")
+
+        if shared:
+            status = "ambiguous"
+        elif ref.startswith("skipped:"):
+            status = "skipped"
+        else:
+            try:
+                body = db._load_body(conn, row["id"], row["session_id"], ref, direction, compressed)
+            except (OSError, EOFError, UnicodeError, zlib.error):
+                if strict:
+                    raise
+                body = None
+            if body is not None:
+                container["text"] = body
+                continue
+            if strict:
+                raise ValueError(f"Unavailable {direction} body for flow {row['id']}: {ref}")
+            status = "missing"
+
+        # No placeholders in replayable data. HAR extensions survive round trips.
+        container["text"] = ""
+        message["_bodyStatus"] = status
+        if not isinstance(flow.get("_rc"), dict):
+            flow["_rc"] = {}
+        flow["_rc"]["bodyTruncated"] = True

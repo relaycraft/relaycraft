@@ -123,7 +123,7 @@ def _handle_export_session(
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
 
-        export_to_file_iter(
+        incomplete = export_to_file_iter(
             monitor.db,
             export_path,
             session_id=session_id,
@@ -132,7 +132,7 @@ def _handle_export_session(
         )
         flow.response = Response.make(
             200,
-            json.dumps({"success": True, "path": export_path}).encode("utf-8"),
+            json.dumps({"success": True, "path": export_path, "incompleteFlows": incomplete}).encode("utf-8"),
             JSON_HEADERS,
         )
     else:
@@ -151,10 +151,10 @@ def _handle_export_har(
     session_id = flow.request.query.get("session_id")
 
     if export_path:
-        export_to_file_iter(monitor.db, export_path, session_id=session_id, format="har")
+        incomplete = export_to_file_iter(monitor.db, export_path, session_id=session_id, format="har")
         flow.response = Response.make(
             200,
-            json.dumps({"success": True, "path": export_path}).encode("utf-8"),
+            json.dumps({"success": True, "path": export_path, "incompleteFlows": incomplete}).encode("utf-8"),
             JSON_HEADERS,
         )
     else:

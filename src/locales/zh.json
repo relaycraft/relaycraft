@@ -424,6 +424,12 @@
     "collapse": "收起"
   },
   "flow": {
+    "body_status": {
+      "skipped": "正文超过保存上限，未保存。",
+      "missing": "正文文件缺失或损坏。",
+      "ambiguous": "旧记录中的请求和响应共用同一文件，无法确认原始正文。"
+    },
+    "incomplete_request": "请求体不完整，请在 Composer 中补全后发送。",
     "analysis": {
       "btn": "智能分析",
       "check_settings": "检查设置",
@@ -1259,6 +1265,8 @@
       "title": "保存当前会话",
       "success": "会话保存成功"
     },
+    "export_failed": "导出失败，请检查正文文件和目标位置。",
+    "export_incomplete": "导出完成，有 {{count}} 条记录缺少可靠的正文，已标记。",
     "export_har_success": "HAR 导出成功",
     "import_har_success": "HAR 导入成功",
     "import_har_failed": "HAR 导入失败",

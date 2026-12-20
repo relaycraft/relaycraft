@@ -12,7 +12,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 addons_dir = os.path.dirname(current_dir)
 sys.path.append(addons_dir)
 
-from core.flowdb import flow_repo
+from core.flowdb import flow_repo, get_all_flows
 from core.flowdb.body_storage import load_body, process_body
 from core.flowdb.cleanup import clear_session, run_cleanup
 from core.flowdb.flow_repo import get_detail, store_flow
@@ -194,7 +194,7 @@ class TestFlowDbBodyStorage(unittest.TestCase):
         self.assertEqual(detail["request"]["postData"]["text"], self.large_a)
         self.assertEqual(detail["response"]["content"]["text"], self.large_b)
 
-    def test_legacy_shared_reference_remains_readable(self):
+    def test_legacy_shared_reference_is_preserved_and_flagged(self):
         session_dir = os.path.join(self.body_dir, self.session_id)
         os.makedirs(session_dir)
         legacy_path = os.path.join(session_dir, "legacy_r.dat")
@@ -212,8 +212,13 @@ class TestFlowDbBodyStorage(unittest.TestCase):
         self.conn.commit()
 
         detail = get_detail(self.db, "legacy")
-        self.assertEqual(detail["request"]["postData"]["text"], "legacy-body")
-        self.assertEqual(detail["response"]["content"]["text"], "legacy-body")
+        exported = get_all_flows(self.db, self.session_id)[0]
+        for flow in (detail, exported):
+            self.assertEqual(flow["request"]["_bodyStatus"], "ambiguous")
+            self.assertEqual(flow["response"]["_bodyStatus"], "ambiguous")
+            self.assertEqual(flow["request"]["postData"]["text"], "")
+            self.assertEqual(flow["response"]["content"]["text"], "")
+        self.assertTrue(os.path.isfile(legacy_path))
 
     def test_repeated_updates_reclaim_only_unreferenced_generations(self):
         store_flow(self.db, _flow("repeat", self.large_a, self.large_b), self.session_id)

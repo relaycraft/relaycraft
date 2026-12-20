@@ -258,6 +258,18 @@ describe("sessionStore", () => {
   });
 
   describe("exportHar", () => {
+    it("distinguishes failed and incomplete exports from complete ones", async () => {
+      vi.mocked(save).mockResolvedValue("/tmp/test.har");
+      vi.mocked(tauriFetch)
+        .mockResolvedValueOnce(Response.json({ success: true, incompleteFlows: 2 }))
+        .mockResolvedValueOnce(Response.json({ success: false }));
+      await useSessionStore.getState().exportHar();
+      expect(notify.warning).toHaveBeenCalledOnce();
+      await useSessionStore.getState().exportHar();
+      expect(notify.error).toHaveBeenCalledOnce();
+      expect(notify.success).not.toHaveBeenCalled();
+    });
+
     it("requests a backend export with path and session id", async () => {
       useSessionStore.setState({ showSessionId: "s9" });
       (save as any).mockResolvedValueOnce("/tmp/out.har");

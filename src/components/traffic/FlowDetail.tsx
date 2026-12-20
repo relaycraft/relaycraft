@@ -316,7 +316,7 @@ export function FlowDetail({ flow, onClose }: FlowDetailProps) {
                 >
                   <button
                     onClick={handleReplay}
-                    disabled={replaying}
+                    disabled={replaying || !!flow.request._bodyStatus}
                     className={`flex items-center gap-1.5 px-3 py-1 bg-blue-500/5 hover:bg-blue-500/10 border border-blue-500/10 hover:border-blue-500/20 text-blue-600 dark:text-blue-400 rounded-lg transition-all duration-200 shadow-sm interactive-pop ${
                       replaying ? "opacity-80" : ""
                     }`}
@@ -369,13 +369,15 @@ export function FlowDetail({ flow, onClose }: FlowDetailProps) {
                   className="h-7 w-7 hover:bg-muted/50 rounded-lg text-muted-foreground hover:text-foreground"
                   tooltipSide="left"
                 />
-                <CopyButton
-                  text={generateCurlCommand(flow)}
-                  label={t("traffic.context_menu.copy_curl")}
-                  showLabel={false}
-                  className="h-7 w-7 hover:bg-muted/50 rounded-lg text-muted-foreground hover:text-foreground"
-                  tooltipSide="left"
-                />
+                {!flow.request._bodyStatus && (
+                  <CopyButton
+                    text={generateCurlCommand(flow)}
+                    label={t("traffic.context_menu.copy_curl")}
+                    showLabel={false}
+                    className="h-7 w-7 hover:bg-muted/50 rounded-lg text-muted-foreground hover:text-foreground"
+                    tooltipSide="left"
+                  />
+                )}
               </div>
             </div>
             {grpcPath && (
@@ -694,7 +696,11 @@ export function FlowDetail({ flow, onClose }: FlowDetailProps) {
                         {t("flow.sections.request_body")}
                       </h3>
                     </div>
-                    {requestIsGrpc ? (
+                    {flow.request._bodyStatus ? (
+                      <p className="text-xs text-warning">
+                        {t(`flow.body_status.${flow.request._bodyStatus}`)}
+                      </p>
+                    ) : requestIsGrpc ? (
                       <GrpcPanel
                         content={flow.request.postData?.text}
                         encoding={flow.request.postData?.encoding}
@@ -752,7 +758,11 @@ export function FlowDetail({ flow, onClose }: FlowDetailProps) {
                         {t("flow.sections.response_body")}
                       </h3>
                     </div>
-                    {responseIsGrpc ? (
+                    {flow.response._bodyStatus ? (
+                      <p className="text-xs text-warning">
+                        {t(`flow.body_status.${flow.response._bodyStatus}`)}
+                      </p>
+                    ) : responseIsGrpc ? (
                       <GrpcPanel
                         content={flow.response.content.text}
                         encoding={flow.response.content.encoding}

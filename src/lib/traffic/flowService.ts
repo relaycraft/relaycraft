@@ -97,6 +97,7 @@ export interface ReplayResponse {
 
 /** Minimal request shape accepted by the `replay_request` backend command. */
 export interface ReplayRequestInput {
+  _bodyStatus?: string;
   method: string;
   url: string;
   headers: HarHeader[];
@@ -109,6 +110,7 @@ export interface ReplayRequestInput {
  * handles the HAR header array -> record conversion in one place.
  */
 export async function replayRequest(request: ReplayRequestInput): Promise<ReplayResponse> {
+  if (request._bodyStatus) throw new Error(i18n.t("flow.incomplete_request"));
   return invoke<ReplayResponse>("replay_request", {
     req: {
       method: request.method,

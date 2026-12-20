@@ -424,6 +424,12 @@
     "collapse": "Collapse"
   },
   "flow": {
+    "body_status": {
+      "skipped": "Body exceeded the storage limit and was not saved.",
+      "missing": "Body data is missing or damaged.",
+      "ambiguous": "This older capture shares a file between request and response. The original bodies cannot be verified."
+    },
+    "incomplete_request": "The request body is incomplete. Restore it in Composer before sending.",
     "analysis": {
       "btn": "AI Analysis",
       "check_settings": "Check Settings",
@@ -1259,6 +1265,8 @@
       "title": "Save Current Session",
       "success": "Session saved successfully"
     },
+    "export_failed": "Export failed. Check the body files and the destination.",
+    "export_incomplete": "Export finished. {{count}} flows with unavailable or ambiguous bodies were flagged.",
     "export_har_success": "HAR exported successfully",
     "import_har_success": "HAR imported successfully",
     "import_har_failed": "HAR import failed",

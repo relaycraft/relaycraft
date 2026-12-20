@@ -189,7 +189,10 @@ export interface RcParsedUrl {
 /**
  * 请求信息
  */
+export type BodyStatus = "skipped" | "missing" | "ambiguous";
+
 export interface FlowRequest {
+  _bodyStatus?: BodyStatus;
   method: string;
   url: string;
   httpVersion: string;
@@ -212,6 +215,7 @@ export interface FlowRequest {
  * 响应信息
  */
 export interface FlowResponse {
+  _bodyStatus?: BodyStatus;
   status: number;
   statusText: string;
   httpVersion: string;

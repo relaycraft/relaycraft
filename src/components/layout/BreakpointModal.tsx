@@ -144,6 +144,7 @@ export function BreakpointModal({ flows, onClose, onResume }: BreakpointModalPro
     onResume(id, mods);
   };
 
+  const bodyStatus = (isRequest ? flow.request : flow.response)._bodyStatus;
   const handleCurrentResume = () => {
     const headerMap: Record<string, string> = {};
     headers.forEach((h) => {
@@ -153,10 +154,10 @@ export function BreakpointModal({ flows, onClose, onResume }: BreakpointModalPro
     const modifications: any = {};
     if (isRequest) {
       modifications.requestHeaders = headerMap;
-      modifications.requestBody = body;
+      if (!bodyStatus) modifications.requestBody = body;
     } else {
       modifications.responseHeaders = headerMap;
-      modifications.responseBody = body;
+      if (!bodyStatus) modifications.responseBody = body;
       modifications.statusCode = statusCode;
     }
 
@@ -382,10 +383,13 @@ export function BreakpointModal({ flows, onClose, onResume }: BreakpointModalPro
                   </label>
                   <div className="bg-muted/20 border border-border/40 rounded-lg p-2.5">
                     <textarea
+                      disabled={!!bodyStatus}
                       value={body}
                       onChange={(e) => setBody(e.target.value)}
                       className="w-full h-36 bg-transparent text-xs font-mono resize-y outline-none placeholder:text-muted-foreground/30"
-                      placeholder={t("common.no_content")}
+                      placeholder={
+                        bodyStatus ? t(`flow.body_status.${bodyStatus}`) : t("common.no_content")
+                      }
                     />
                   </div>
                 </div>

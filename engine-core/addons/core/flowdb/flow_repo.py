@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Dict, List, Optional
 
-from .body_storage import get_placeholder
+from .body_storage import get_placeholder, restore_bodies
 
 
 def build_flow_data_clean(flow_data: Dict, req_ref: str, res_ref: str) -> str:
@@ -449,7 +449,6 @@ def get_detail(db, flow_id: str) -> Optional[Dict]:
             return None
 
         flow_data = json.loads(row["data"])
-        session_id = row["session_id"]
         req_ref = row["request_body_ref"]
         res_ref = row["response_body_ref"]
         t3 = time_module.time()
@@ -466,15 +465,7 @@ def get_detail(db, flow_id: str) -> Optional[Dict]:
                 compressed_bodies[body_row["type"]] = body_row["data"]
         t4 = time_module.time()
 
-        if req_ref and req_ref != "inline":
-            body = db._load_body(conn, flow_id, session_id, req_ref, "request", compressed_bodies)
-            if body and flow_data.get("request", {}).get("postData"):
-                flow_data["request"]["postData"]["text"] = body
-
-        if res_ref and res_ref != "inline":
-            body = db._load_body(conn, flow_id, session_id, res_ref, "response", compressed_bodies)
-            if body and flow_data.get("response", {}).get("content"):
-                flow_data["response"]["content"]["text"] = body
+        restore_bodies(db, conn, row, flow_data, compressed_bodies)
         t5 = time_module.time()
 
         total_ms = (t5 - t0) * 1000

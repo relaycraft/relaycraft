@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { version as APP_VERSION } from "../../package.json";
+import i18n from "../i18n";
 import { Logger } from "../lib/logger";
+import { notify } from "../lib/notify";
 import type { Flow } from "../types";
 import { getHeaderValue } from "../types/flow";
 
@@ -103,6 +105,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
   setLastResponse: (lastResponse) => set({ lastResponse }),
 
   setComposerFromFlow: (flow) => {
+    if (flow.request._bodyStatus) notify.warning(i18n.t("flow.incomplete_request"));
     // Convert HAR headers to header array format
     const headerArray = (flow.request.headers || []).map((h) => ({
       key: h.name,

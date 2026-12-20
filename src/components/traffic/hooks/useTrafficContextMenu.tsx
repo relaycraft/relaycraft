@@ -122,7 +122,7 @@ export function useTrafficContextMenu() {
         {
           label: t("traffic.context_menu.copy_curl"),
           icon: <Terminal className="w-3.5 h-3.5" />,
-          disabled: !menuTargetFlow,
+          disabled: !menuTargetFlow || !!menuTargetFlow.request._bodyStatus,
           onClick: () => {
             if (menuTargetFlow) {
               navigator.clipboard.writeText(generateCurlCommand(menuTargetFlow));
@@ -213,7 +213,7 @@ export function useTrafficContextMenu() {
                 label: t("traffic.context_menu.replay"),
                 icon: <RotateCcw className="w-3.5 h-3.5" />,
                 shortcut: isMac ? "⌘R" : "Ctrl+R",
-                disabled: !menuTargetFlow,
+                disabled: !menuTargetFlow || !!menuTargetFlow.request._bodyStatus,
                 onClick: async () => {
                   if (!menuTargetFlow) return;
                   try {

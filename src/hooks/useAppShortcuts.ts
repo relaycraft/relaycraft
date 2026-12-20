@@ -111,6 +111,10 @@ export function useAppShortcuts() {
               notify.warning(t("traffic.stream_replay_unsupported"), { toastOnly: true });
               return;
             }
+            if (selectedFlow.request._bodyStatus) {
+              notify.warning(t("flow.incomplete_request"), { toastOnly: true });
+              return;
+            }
             try {
               await replayRequest(selectedFlow.request);
               notify.success(t("traffic.replay_success"), { toastOnly: true });
