@@ -267,6 +267,23 @@ class TestFlowDbExport(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b"original")
                 self.assertEqual(list(target.parent.glob("*.tmp")), [])
 
+    def test_open_export_target_keeps_the_previous_reader_intact(self):
+        store_flow(self.db, _flow("captured", "a", "b"), self.session_id)
+        target = Path(self.tmpdir.name) / "open.relay"
+        target.write_bytes(b"previous-export")
+        with target.open("rb") as reader:
+            if os.name == "nt":
+                # A normal Windows reader does not share delete access.
+                with self.assertRaises(PermissionError):
+                    self._export(target.name)
+                self.assertEqual(target.read_bytes(), b"previous-export")
+            else:
+                saved = self._export(target.name)
+                self.assertEqual(saved["flows"][0]["id"], "captured")
+            self.assertEqual(reader.read(), b"previous-export")
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
+        self.assertEqual(self._export(target.name)["flows"][0]["id"], "captured")
+
     def test_replace_failure_preserves_target_and_removes_temporary_file(self):
         store_flow(self.db, _flow("replace", "", "complete"), self.session_id)
         target = os.path.join(self.tmpdir.name, "replace.relay")

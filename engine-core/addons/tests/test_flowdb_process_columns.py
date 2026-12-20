@@ -1,8 +1,12 @@
+import gzip
+import json
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 # Add parent addon directory to sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -13,7 +17,7 @@ sys.path.append(addons_dir)
 import tests.mock_mitmproxy  # noqa: F401
 
 from core.flow_database import FlowDatabase
-from core.flowdb.flow_repo import extract_index, get_indices, store_flow
+from core.flowdb.flow_repo import extract_index, get_detail, get_indices, store_flow
 from core.flowdb.session_repo import create_session
 
 # The flow_indices schema as it existed before pid/process_name columns.
@@ -133,7 +137,9 @@ def _flow_data(flow_id="f1", pid=4321, process_name="curl", process_path="/usr/b
 
 class TestFlowDbProcessColumns(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.mkdtemp(prefix="rc149-db-")
+        directory = tempfile.TemporaryDirectory(prefix="rc149-db-")
+        self.addCleanup(directory.cleanup)
+        self.tmpdir = directory.name
         self.db_path = os.path.join(self.tmpdir, "traffic.db")
         self.body_dir = os.path.join(self.tmpdir, "bodies")
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
@@ -144,8 +150,48 @@ class TestFlowDbProcessColumns(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        self.db = FlowDatabase(db_path=self.db_path, body_dir=self.body_dir)
+        self._open()
+
+    def _open(self):
+        with patch("core.flow_database.threading.Thread.start"):
+            self.db = FlowDatabase(db_path=self.db_path, body_dir=self.body_dir)
         self.addCleanup(self.db.close)
+
+    def test_existing_history_survives_upgrade_and_reopen(self):
+        self.db.close()
+        self.db_path = os.path.join(self.tmpdir, "legacy.db")
+        legacy = _flow_data("legacy", pid=None, process_name="", process_path="")
+        legacy["response"]["content"]["text"] = "__FILE__"
+        external = Path(self.body_dir) / "archive" / "legacy_r.dat"
+        external.parent.mkdir()
+        compressed = gzip.compress(b"body")
+        external.write_bytes(compressed)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executescript(_OLD_SCHEMA)
+            with conn:
+                conn.execute("INSERT INTO sessions(id, name, created_at, updated_at) VALUES ('archive','old',1,1)")
+                conn.execute("""
+                    INSERT INTO flow_indices(id, session_id, method, url, host, path, status,
+                                             started_datetime, time, size, msg_ts)
+                    VALUES ('legacy','archive','GET',?,'example.com','/api',200,?,12.5,4,?)
+                """, (legacy["request"]["url"], legacy["startedDateTime"], legacy["msg_ts"]))
+                conn.execute("""
+                    INSERT INTO flow_details(id, session_id, data, request_body_ref, response_body_ref)
+                    VALUES ('legacy','archive',?,'inline','file:legacy_r.dat')
+                """, (json.dumps(legacy),))
+        finally:
+            conn.close()
+
+        for _ in range(2):
+            self._open()
+            self.db._cleanup_old_sessions()
+            rows = get_indices(self.db, session_id="archive")
+            self.assertEqual([(r["id"], r["msg_ts"], r["pid"]) for r in rows],
+                             [("legacy", legacy["msg_ts"], None)])
+            self.assertEqual(get_detail(self.db, "legacy")["response"]["content"]["text"], "body")
+            self.assertEqual(external.read_bytes(), compressed)
+            self.db.close()
 
     def _columns(self, table="flow_indices"):
         conn = sqlite3.connect(self.db_path)

@@ -1,20 +1,26 @@
 # RelayCraft Addon Tests
 
-This directory contains unit tests for the critical Python addons located in `resources/addons`.
+This directory contains unit tests for the critical Python addons located in `engine-core/addons`.
 
 ## How to Run Tests
 
-Ensure you have Python installed, then run the following command from the `src-tauri/resources/addons` directory:
+Install `engine-core/requirements.txt` in a Python 3.12 environment. Run from `engine-core/addons`.
 
 ```powershell
 python -m unittest discover -s tests
 ```
 
-To run a specific test file:
+To run a specific test file, use unittest discovery.
 
 ```powershell
-python -m unittest tests/test_rules.py
+python -m unittest discover -s tests -p 'test_rules.py'
 ```
+
+## Traffic compatibility
+
+Run `python tests/traffic_engine_smoke.py -v` separately. It starts a local echo server and a proxy using temporary data. Set `RELAYCRAFT_TEST_PACKAGED=1` to use a freshly built engine and its staged addons.
+
+See the [validation plan](../../../docs/performance-scale-plan.md#6-发布验证与停止条件) for simulated retention and disk pressure, coverage limits and the manual three-platform workflow.
 
 ## Test Structure
 

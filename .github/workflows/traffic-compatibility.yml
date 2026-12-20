@@ -1,0 +1,41 @@
+name: Traffic compatibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  traffic:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: engine-core/requirements.txt
+      - name: Install engine dependencies
+        run: python -m pip install -r engine-core/requirements.txt
+      - name: Check storage, upgrades and HTTP handlers
+        working-directory: engine-core/addons
+        env:
+          RELAYCRAFT_DATA_DIR: ${{ runner.temp }}/traffic-tests
+        shell: bash
+        run: |
+          python -m unittest discover -s tests -p 'test_flow*.py' -v
+          python -m unittest discover -s tests -p 'test_http_handlers_smoke.py' -v
+      - name: Package local engine
+        run: python engine-core/build.py
+      - name: Exercise rules, breakpoints and traffic APIs
+        env:
+          RELAYCRAFT_TEST_PACKAGED: "1"
+        run: python engine-core/addons/tests/traffic_engine_smoke.py -v
