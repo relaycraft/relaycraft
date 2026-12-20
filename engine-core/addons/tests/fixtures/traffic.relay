@@ -1,0 +1,23 @@
+{
+  "name": "Synthetic session",
+  "metadata": { "createdAt": 1704067200125, "flowCount": 2 },
+  "flows": [
+    {
+      "id": "literal", "startedDateTime": "2024-01-01T00:00:00.125Z", "msg_ts": 1704067200.125,
+      "request": {
+        "method": "POST", "url": "https://example.test/literal",
+        "postData": { "mimeType": "text/plain", "text": "__FILE__" }
+      },
+      "response": { "status": 200, "content": { "size": 0, "text": "" } }
+    },
+    {
+      "id": "skipped", "startedDateTime": "2024-01-01T00:00:01.125Z", "msg_ts": 1704067201.125,
+      "request": { "method": "GET", "url": "https://example.test/large" },
+      "response": {
+        "status": 200, "_bodyStatus": "skipped",
+        "content": { "mimeType": "text/plain", "size": 60000000, "text": "" }
+      },
+      "_rc": { "bodyTruncated": true }
+    }
+  ]
+}

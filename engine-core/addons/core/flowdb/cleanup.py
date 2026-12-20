@@ -43,7 +43,10 @@ def get_import_retention(metadata) -> Tuple[bool, Optional[float]]:
     if not isinstance(parsed, dict):
         return False, None
 
-    imported_at = parsed.get("importedAt")
+    status = parsed.get("status")
+    if status == "importing":
+        return True, None
+    imported_at = parsed.get("failedAt" if status == "error" else "importedAt")
     if (
         isinstance(imported_at, (int, float))
         and not isinstance(imported_at, bool)
@@ -52,7 +55,7 @@ def get_import_retention(metadata) -> Tuple[bool, Optional[float]]:
         imported_ts = imported_at / 1000.0
     else:
         imported_ts = None
-    pending = parsed.get("status") in ("importing", "error") and imported_ts is None
+    pending = status == "error" and imported_ts is None
     return pending, imported_ts
 
 
@@ -106,13 +109,11 @@ def run_cleanup(db):
                     continue
                 if imported_at is not None and imported_at >= age_threshold:
                     continue
-                # Fetch only expired IDs using the session/time index.
-                cutoff = "" if imported_at is not None else " AND msg_ts < ?"
-                args = (sid,) if imported_at is not None else (sid, age_threshold)
+                # Import protection can delay expiry, never shorten a request's lifetime.
                 while True:
                     rows = conn.execute(
-                        "SELECT id FROM flow_indices WHERE session_id = ?" + cutoff + " LIMIT 500",
-                        args,
+                        "SELECT id FROM flow_indices WHERE session_id = ? AND msg_ts < ? LIMIT 500",
+                        (sid, age_threshold),
                     ).fetchall()
                     if not rows:
                         break

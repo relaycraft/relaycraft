@@ -23,6 +23,7 @@ from .flowdb.schema import Config, SCHEMA
 from .flowdb.body_storage import process_body, load_body
 from .flowdb.session_repo import (
     create_new_session,
+    recover_interrupted_imports,
     get_active_session as _get_active_session,
 )
 from .flowdb.cleanup import (
@@ -62,6 +63,7 @@ class FlowDatabase:
 
         # Initialize database
         self._init_db()
+        recover_interrupted_imports(self._get_conn())
 
         # Get or reuse active session (created by frontend on launch)
         self._current_session_id = self._get_or_reuse_session_id()
@@ -255,6 +257,8 @@ class FlowDatabase:
             keep_count = Config.MAX_SESSIONS
         if max_age_days is None:
             max_age_days = Config.MAX_FLOW_AGE_DAYS
+        if max_age_days <= 0:
+            return 0
         conn = self._get_conn()
         now = time.time()
         cutoff_time = now - (max_age_days * 24 * 60 * 60)
@@ -270,8 +274,16 @@ class FlowDatabase:
                 pending, imported_at = get_import_retention(row["metadata"])
                 if pending or (imported_at is not None and imported_at >= cutoff_time):
                     continue
-                if row["id"] not in self._pending_writes:
-                    expired.append(row["id"])
+                if row["id"] in self._pending_writes:
+                    continue
+                # Apply the session count cutoff first. Skipping a mixed session
+                # must never put a different session on the deletion list.
+                if conn.execute(
+                    "SELECT 1 FROM flow_indices WHERE session_id = ? AND msg_ts >= ? LIMIT 1",
+                    (row["id"], cutoff_time),
+                ).fetchone():
+                    continue
+                expired.append(row["id"])
             with conn:
                 conn.executemany("DELETE FROM sessions WHERE id = ?", [(sid,) for sid in expired])
             for sid in expired:

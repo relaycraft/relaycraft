@@ -9,6 +9,21 @@ from ..flowdb import (
     update_session_import_status,
 )
 from ..har_converters import normalize_har_entries
+from .errors import JSON_HEADERS
+
+
+def _archive_items(fh, array_path: str):
+    """Distinguish an empty array from a missing or wrongly typed collection."""
+    import ijson
+
+    for prefix, event, _ in ijson.parse(fh):
+        if prefix == array_path or (array_path == "flows" and not prefix and event == "start_array"):
+            if event != "start_array":
+                break
+            # Rewind only the header so the native parser streams the payload directly.
+            fh.seek(0)
+            return ijson.items(fh, f"{prefix}.item" if prefix else "item")
+    raise ValueError(f"Expected an array at {array_path}")
 
 
 def _mark_import_error(monitor: Any, session_id: Any, error: Exception) -> None:
@@ -27,15 +42,17 @@ def _handle_import_session(monitor: Any, flow: Any, Response: Any) -> None:
 
         if flow.request.method == "POST":
             data = json.loads(flow.request.content.decode("utf-8"))
+            flows = data.get("flows") if isinstance(data, dict) else data
+            if not isinstance(flows, list):
+                flow.response = Response.make(400, b'{"error":"Expected a flows array"}', JSON_HEADERS)
+                return
 
             if isinstance(data, list):
-                flows = data
                 session_name = f"Imported Session ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})"
                 session_description = ""
                 session_metadata = {"type": "session_import", "status": "importing"}
                 session_created_at = None
             else:
-                flows = data.get("flows", [])
                 session_name = data.get("name") or f"Imported Session ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})"
                 session_description = data.get("description") or ""
                 session_metadata = data.get("metadata") or {}
@@ -159,14 +176,7 @@ def _handle_import_session_file(monitor: Any, flow: Any, Response: Any) -> None:
             def stream_import_worker() -> None:
                 try:
                     with open(file_path, "rb") as fh:
-                        fh.seek(0)
-                        first_char = b""
-                        while first_char in (b"", b" ", b"\t", b"\r", b"\n"):
-                            first_char = fh.read(1)
-                        fh.seek(0)
-
-                        item_path = "item" if first_char == b"[" else "flows.item"
-                        flows_stream = ijson.items(fh, item_path)
+                        flows_stream = _archive_items(fh, "flows")
 
                         batch = []
                         batch_size = 500
@@ -238,7 +248,11 @@ def _handle_import_har(monitor: Any, flow: Any, Response: Any) -> None:
 
         if flow.request.method == "POST":
             har_data = json.loads(flow.request.content.decode("utf-8"))
-            entries = har_data.get("log", {}).get("entries", []) or []
+            log = har_data.get("log") if isinstance(har_data, dict) else None
+            entries = log.get("entries") if isinstance(log, dict) else None
+            if not isinstance(entries, list):
+                flow.response = Response.make(400, b'{"error":"Expected a log.entries array"}', JSON_HEADERS)
+                return
 
             session_id = create_session(
                 monitor.db,
@@ -249,7 +263,8 @@ def _handle_import_har(monitor: Any, flow: Any, Response: Any) -> None:
             )
 
             flows, indices = normalize_har_entries(entries)
-            store_flows_batch(monitor.db, flows, session_id=session_id)
+            if store_flows_batch(monitor.db, flows, session_id=session_id) != len(entries):
+                raise RuntimeError("Incomplete HAR import")
             update_session_flow_count(monitor.db, session_id)
             update_session_import_status(monitor.db, session_id, "ready")
 
@@ -316,11 +331,10 @@ def _handle_import_har_file(monitor: Any, flow: Any, Response: Any) -> None:
 
             def stream_har_worker() -> None:
                 try:
-                    import ijson
                     import time
 
                     with open(file_path, "rb") as fh:
-                        entries_stream = ijson.items(fh, "log.entries.item")
+                        entries_stream = _archive_items(fh, "log.entries")
 
                         batch = []
                         batch_size = 500
@@ -330,13 +344,15 @@ def _handle_import_har_file(monitor: Any, flow: Any, Response: Any) -> None:
 
                             if len(batch) >= batch_size:
                                 flows, _ = normalize_har_entries(batch)
-                                store_flows_batch(monitor.db, flows, session_id=session_id)
+                                if store_flows_batch(monitor.db, flows, session_id=session_id) != len(batch):
+                                    raise RuntimeError("Incomplete HAR import")
                                 batch = []
                                 time.sleep(0.01)
 
                         if batch:
                             flows, _ = normalize_har_entries(batch)
-                            store_flows_batch(monitor.db, flows, session_id=session_id)
+                            if store_flows_batch(monitor.db, flows, session_id=session_id) != len(batch):
+                                raise RuntimeError("Incomplete HAR import")
 
                         update_session_flow_count(monitor.db, session_id)
                         update_session_import_status(monitor.db, session_id, "ready")

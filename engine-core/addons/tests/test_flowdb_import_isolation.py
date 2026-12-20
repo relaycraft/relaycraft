@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,7 @@ sys.path.append(addons_dir)
 
 from core.flowdb import flow_repo
 from core.flowdb.body_storage import load_body, process_body
+from core.flowdb.export import export_to_file_iter
 from core.flowdb.flow_repo import get_detail, get_indices, store_flow, store_flows_batch
 from core.flowdb.schema import Config, SCHEMA
 from core.flowdb.session_repo import create_session, delete_session
@@ -231,6 +233,71 @@ class TestFlowDbImportIsolation(unittest.TestCase):
         self.assertEqual([row["id"] for row in rows], ["live-id"])
         self.assertEqual(get_detail(self.db, "live-id")["response"]["content"]["text"], "after")
 
+    def _import_file(self, path, expected_status="ready"):
+        monitor = SimpleNamespace(db=self.db, logger=MagicMock())
+        request = SimpleNamespace(method="POST", content=json.dumps({"path": str(path)}).encode())
+        flow = SimpleNamespace(request=request, response=None)
+        route = "relay_import_har_file" if path.suffix == ".har" else "relay_import_session_file"
+        handle_import_routes(monitor, flow, route, _FakeResponse)
+        self.assertEqual(flow.response.status_code, 200)
+        sid = json.loads(flow.response.content)["session_id"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with self.db._lock:
+                row = self.conn.execute("SELECT metadata FROM sessions WHERE id = ?", (sid,)).fetchone()
+            metadata = json.loads(row["metadata"])
+            if metadata.get("status") in ("ready", "error"):
+                self.assertEqual(metadata["status"], expected_status, metadata)
+                return sid
+            time.sleep(0.02)
+        self.fail("File import did not finish")
+
+    def test_invalid_archive_is_not_a_successful_empty_import(self):
+        for ext, invalid, valid in (
+            ("har", {"log": {}}, {"log": {"entries": []}}),
+            ("relay", {"flows": {}}, {"flows": []}),
+        ):
+            with self.subTest(ext=ext):
+                path = Path(self.tmpdir.name) / ("input." + ext)
+                path.write_text(json.dumps(invalid))
+                self._import_file(path, "error")
+                path.write_text(json.dumps(valid))
+                self._import_file(path)
+        path = Path(self.tmpdir.name) / "legacy.relay"
+        path.write_text("  []")
+        self._import_file(path)
+
+    def test_invalid_in_memory_archive_fails_before_session_creation(self):
+        for kind, payload in (("har", {"log": {"entries": {}}}), ("session", {})):
+            with self.subTest(kind=kind):
+                request = SimpleNamespace(method="POST", content=json.dumps(payload).encode())
+                flow = SimpleNamespace(request=request, response=None)
+                monitor = MagicMock(db=self.db)
+                handle_import_routes(monitor, flow, "relay_import_" + kind, _FakeResponse)
+                self.assertEqual(flow.response.status_code, 400)
+                self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
+
+    def test_portable_archives_round_trip_through_both_formats(self):
+        for source in ("traffic.har", "traffic.relay"):
+            with self.subTest(source=source):
+                path = Path(__file__).parent / "fixtures" / source
+                archive = json.loads(path.read_text(encoding="utf-8"))
+                expected = archive["flows"] if source.endswith(".relay") else archive["log"]["entries"]
+                sid = self._import_file(path)
+                for fmt, suffix in (("session", ".relay"), ("har", ".har")):
+                    target = Path(self.tmpdir.name) / ("copy" + suffix)
+                    flagged = export_to_file_iter(self.db, target, sid, fmt)
+                    self.assertEqual(flagged, int(source.endswith(".relay")))
+                    copy_id = self._import_file(target)
+                    rows = get_indices(self.db, session_id=copy_id, since=0)
+                    self.assertEqual(len(rows), len(expected))
+                    for row, original in zip(rows, expected):
+                        actual = get_detail(self.db, row["id"])
+                        for field in ("startedDateTime", "request", "response"):
+                            self.assertEqual(actual[field], original[field])
+                        self.assertEqual(actual.get("_rc", {}).get("bodyTruncated"),
+                                         original.get("_rc", {}).get("bodyTruncated"))
+
     def test_file_import_waits_for_actual_count_and_isolates_reimport(self):
         store_flow(self.db, _flow("file-shared", "original"), self._session("original"))
         relay_path = os.path.join(self.tmpdir.name, "sample.relay")
@@ -239,35 +306,7 @@ class TestFlowDbImportIsolation(unittest.TestCase):
 
         imported_ids = []
         for _ in range(2):
-            monitor = SimpleNamespace(db=self.db, logger=MagicMock())
-            request = SimpleNamespace(
-                method="POST",
-                content=json.dumps({"path": relay_path}).encode("utf-8"),
-            )
-            route_flow = SimpleNamespace(request=request, response=None)
-            handle_import_routes(
-                monitor,
-                route_flow,
-                "relay_import_session_file",
-                _FakeResponse,
-            )
-            self.assertEqual(route_flow.response.status_code, 200)
-            response = json.loads(route_flow.response.content)
-            session_id = response["session_id"]
-
-            deadline = time.time() + 10
-            while True:
-                with self.db._lock:
-                    row = self.conn.execute(
-                        "SELECT metadata FROM sessions WHERE id = ?", (session_id,)
-                    ).fetchone()
-                metadata = json.loads(row["metadata"])
-                if metadata.get("status") in ("ready", "error"):
-                    break
-                if time.time() > deadline:
-                    self.fail("File import did not finish")
-                time.sleep(0.02)
-            self.assertEqual(metadata.get("status"), "ready", metadata)
+            session_id = self._import_file(Path(relay_path))
             rows = get_indices(self.db, session_id=session_id, since=0)
             self.assertEqual(len(rows), 1)
             self.assertNotEqual(rows[0]["id"], "file-shared")

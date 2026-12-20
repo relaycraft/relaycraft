@@ -82,6 +82,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       });
       if (response.ok) {
         const sessions: DbSession[] = await response.json();
+        for (const session of sessions) {
+          if (typeof session.metadata === "string") {
+            try {
+              session.metadata = JSON.parse(session.metadata);
+            } catch {
+              session.metadata = undefined;
+            }
+          }
+        }
 
         // Only update state if data actually changed
         const currentSessions = get().dbSessions;

@@ -264,6 +264,11 @@ export function SessionSwitcher() {
                           >
                             {formatDateTime(session.created_at)}
                           </span>
+                          {session.metadata?.status === "error" && (
+                            <span className="text-warning text-[10px]">
+                              {t("session.import_partial")}
+                            </span>
+                          )}
                           {isWriting && (
                             <span className="flex h-1.5 w-1.5 relative">
                               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-success opacity-75" />

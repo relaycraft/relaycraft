@@ -127,9 +127,35 @@ def update_session_import_status(
     updates: Dict[str, Any] = {"status": status}
     if status == "ready":
         updates["importedAt"] = int(time.time() * 1000)
+    elif status == "error":
+        updates["failedAt"] = int(time.time() * 1000)
     if error_message is not None:
         updates["error_message"] = error_message
     return update_session_metadata(db, session_id, updates)
+
+
+def recover_interrupted_imports(conn):
+    """Run once before the engine accepts imports. Keep partially committed data."""
+    rows = conn.execute(
+        "SELECT id, metadata FROM sessions WHERE is_active = 0 AND metadata IS NOT NULL"
+    ).fetchall()
+    now = int(time.time() * 1000)
+    with conn:
+        for row in rows:
+            try:
+                meta = json.loads(row["metadata"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(meta, dict) or meta.get("type") not in ("session_import", "har_import"):
+                continue
+            if meta.get("status") == "importing" or (
+                meta.get("status") == "error" and not meta.get("failedAt")
+            ):
+                meta.update(status="error", failedAt=now)
+                conn.execute(
+                    "UPDATE sessions SET metadata = ? WHERE id = ? AND metadata = ?",
+                    (json.dumps(meta), row["id"], row["metadata"]),
+                )
 
 
 def get_active_session(db) -> Optional[Dict]:

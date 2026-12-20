@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 addons_dir = os.path.dirname(current_dir)
@@ -15,7 +15,7 @@ sys.path.append(addons_dir)
 from core.flow_database import FlowDatabase
 from core.flowdb.cleanup import run_cleanup
 from core.flowdb.schema import Config, SCHEMA
-from core.flowdb.session_repo import update_session_import_status
+from core.flowdb.session_repo import recover_interrupted_imports, update_session_import_status
 
 
 class _FakeDb:
@@ -167,17 +167,59 @@ class TestFlowDbImportRetention(unittest.TestCase):
         run_cleanup(self.db)
         self.assertNotIn("pending", self._session_ids())
 
-    def test_expired_import_uses_completion_time_even_for_recent_request(self):
-        self._session(
-            "expired",
-            self.old,
-            {"type": "session_import", "status": "ready", "importedAt": int(self.old * 1000)},
-        )
-        self._flow("expired-flow", "expired", self.now)
+    def test_interrupted_and_failed_imports_get_one_local_retention_period(self):
+        for status in ("importing", "error"):
+            self._session(status, self.old, {"type": "session_import", "status": status})
+            self._flow(status, status, self.old)
+        recover_interrupted_imports(self.conn)
+        first = list(self.conn.execute("SELECT metadata FROM sessions"))
+        for row in first:
+            metadata = json.loads(row[0])
+            self.assertEqual(metadata["status"], "error")
+            self.assertAlmostEqual(metadata["failedAt"] / 1000, self.now, delta=2)
+        recover_interrupted_imports(self.conn)
+        self.assertEqual(first, list(self.conn.execute("SELECT metadata FROM sessions")))
+        run_cleanup(self.db)
+        self.assertEqual(self._flow_ids(), {"importing", "error"})
+        with patch("time.time", return_value=self.now + 31 * 86400):
+            run_cleanup(self.db)
+        self.assertEqual(self._flow_ids(), set())
+
+    def test_periodic_cleanup_checks_each_request_after_import_protection_expires(self):
+        for status, key in (("ready", "importedAt"), ("error", "failedAt")):
+            self._session(status, self.old, {
+                "type": "session_import", "status": status, key: int(self.old * 1000)
+            })
+            self._flow(status + "-old", status, self.old)
+            self._flow(status + "-new", status, self.now)
 
         run_cleanup(self.db)
-        self.assertNotIn("expired-flow", self._flow_ids())
-        self.assertNotIn("expired", self._session_ids())
+        self.assertEqual(self._flow_ids(), {"ready-new", "error-new"})
+        self.assertEqual(self._session_ids(), {"ready", "error"})
+        with patch("time.time", return_value=self.now + 31 * 86400):
+            run_cleanup(self.db)
+        self.assertEqual(self._flow_ids(), set())
+
+    def test_startup_does_not_drop_recent_requests_with_an_old_session(self):
+        for sid in ("mixed", "old-only"):
+            self._session(sid, self.old, {
+                "type": "session_import", "status": "ready", "importedAt": int(self.old * 1000)
+            })
+            self._flow(sid + "-old", sid, self.old)
+        self._flow("recent", "mixed", self.now)
+
+        self.assertEqual(FlowDatabase._cleanup_old_sessions(self.db, 0, 30), 1)
+        self.assertEqual(self._flow_ids(), {"mixed-old", "recent"})
+        run_cleanup(self.db)
+        self.assertEqual(self._flow_ids(), {"recent"})
+
+    def test_disabled_age_limit_also_prevents_startup_expiry(self):
+        self._session("archive", self.old)
+        self._flow("old", "archive", self.old)
+        Config.MAX_FLOW_AGE_DAYS = 0
+        self.assertEqual(FlowDatabase._cleanup_old_sessions(self.db, keep_count=0), 0)
+        run_cleanup(self.db)
+        self.assertEqual(self._flow_ids(), {"old"})
 
     def test_capacity_cleanup_does_not_substitute_other_sessions_for_pending_import(self):
         Config.MAX_FLOW_AGE_DAYS = 0
