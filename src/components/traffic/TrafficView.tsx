@@ -129,7 +129,10 @@ export function TrafficView({ onToggleProxy, loading }: TrafficViewProps) {
     }
   };
 
-  const { filteredIndices, bodySearching } = useTrafficSearch({
+  const loadedCount = (pausedIndices ?? indices).length;
+  const sessionCount = dbSessions.find((s) => s.id === showSessionId)?.flow_count ?? 0;
+  const partialList = sessionCount > loadedCount;
+  const { filteredIndices, bodySearching, searchFailed, coverage, retry } = useTrafficSearch({
     indices,
     pausedIndices,
     filterText: debouncedFilterText,
@@ -332,7 +335,7 @@ export function TrafficView({ onToggleProxy, loading }: TrafficViewProps) {
             onlyMatched={onlyMatched}
             setOnlyMatched={setOnlyMatched}
             filteredCount={filteredIndices.length}
-            totalCount={indices.length}
+            totalCount={loadedCount}
             autoScroll={autoScroll}
             bodySearching={bodySearching}
             captureScopeSlot={<CaptureScopeButton />}
@@ -349,12 +352,45 @@ export function TrafficView({ onToggleProxy, loading }: TrafficViewProps) {
             }}
           />
 
+          {(partialList || coverage) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 text-xs text-muted-foreground border-b border-border/50">
+              {partialList && (
+                <span>
+                  {t("traffic.loaded_range", { loaded: loadedCount, total: sessionCount })}
+                </span>
+              )}
+              {coverage && <span>{t("traffic.checked_range", coverage)}</span>}
+              {coverage && !bodySearching && coverage.checked < coverage.candidates && (
+                <span>
+                  {t("traffic.not_checked", { count: coverage.candidates - coverage.checked })}
+                </span>
+              )}
+              {coverage && isRegex && <span>{t("traffic.content_literal")}</span>}
+              {searchFailed && (
+                <span role="alert" className="text-warning">
+                  {t("traffic.search_failed")}{" "}
+                  <button type="button" className="underline" onClick={retry}>
+                    {t("traffic.search_retry")}
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
           <div className="flex-1 relative flex flex-col min-h-0 z-0">
             {filteredIndices.length === 0 ? (
               <div className="flex-1">
                 <TrafficEmptyStates
                   t={t}
-                  hasAnyIndices={indices.length > 0}
+                  hasAnyIndices={loadedCount > 0}
+                  searchTitle={
+                    searchFailed
+                      ? t("traffic.search_failed")
+                      : bodySearching
+                        ? t("traffic.searching")
+                        : partialList || (coverage && coverage.checked < coverage.candidates)
+                          ? t("traffic.partial_empty")
+                          : undefined
+                  }
                   filterText={filterText}
                   onlyMatched={onlyMatched}
                   active={active}

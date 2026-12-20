@@ -5,6 +5,7 @@ import { EmptyState } from "../common/EmptyState";
 interface TrafficEmptyStatesProps {
   t: TFunction;
   hasAnyIndices: boolean;
+  searchTitle?: string;
   filterText: string;
   onlyMatched: boolean;
   active: boolean;
@@ -19,6 +20,7 @@ interface TrafficEmptyStatesProps {
 export function TrafficEmptyStates({
   t,
   hasAnyIndices,
+  searchTitle,
   filterText,
   onlyMatched,
   active,
@@ -33,7 +35,7 @@ export function TrafficEmptyStates({
     return (
       <EmptyState
         icon={Search}
-        title={t("traffic.empty_search")}
+        title={searchTitle ?? t("traffic.empty_search")}
         description={
           <div className="flex flex-wrap items-center justify-center gap-1.5 mt-1">
             {t("traffic.filter.current")}

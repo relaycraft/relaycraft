@@ -9,22 +9,35 @@ import i18n from "../../i18n";
 import { useRuleStore } from "../../stores/ruleStore";
 import type { Flow, HarHeader, RcMatchedHit, SsePollResponse, WsResendRequest } from "../../types";
 import { harToLegacyHeaders } from "../../types";
+import type { FilterItem } from "../filterParser";
 import { Logger } from "../logger";
 import { getBackendPort } from "./portState";
 
 export async function searchFlowContent(
-  keyword: string,
-  type: "response" | "request" | "header",
-  sessionId?: string | null,
-): Promise<{ matches: string[]; scanned: number }> {
-  const url = `http://127.0.0.1:${getBackendPort()}/_relay/search`;
-  const res = await tauriFetch(url, {
+  filters: Record<"response" | "request" | "header", FilterItem[]>,
+  flowIds: string[],
+  sessionId: string | null,
+  caseSensitive: boolean,
+  signal: AbortSignal,
+): Promise<{ matches: string[]; checked: string[] }> {
+  const res = await tauriFetch(`http://127.0.0.1:${getBackendPort()}/_relay/search`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ keyword, type, session_id: sessionId ?? null }),
+    body: JSON.stringify({
+      filters,
+      flow_ids: flowIds,
+      session_id: sessionId,
+      case_sensitive: caseSensitive,
+    }),
+    signal,
   });
   if (!res.ok) throw new Error(`Content search failed: ${res.status}`);
-  return res.json();
+  const data = await res.json();
+  // Older engines cannot confirm which rows were actually searched.
+  if (!(Array.isArray(data.checked) && Array.isArray(data.matches))) {
+    throw new Error("Search coverage unavailable");
+  }
+  return data;
 }
 
 export async function fetchFlowDetail(id: string): Promise<Flow | null> {

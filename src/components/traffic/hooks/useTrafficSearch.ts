@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { matchFlow, parseFilter } from "../../../lib/filterParser";
 import { searchFlowContent } from "../../../lib/traffic";
 import type { FlowIndex } from "../../../types";
@@ -13,10 +13,8 @@ interface UseTrafficSearchOptions {
   sessionId: string | null;
 }
 
-interface UseTrafficSearchResult {
-  filteredIndices: FlowIndex[];
-  bodySearching: boolean;
-}
+const SEARCH_WINDOW = 5000;
+const BATCH_SIZE = 200;
 
 export function useTrafficSearch({
   indices,
@@ -26,89 +24,104 @@ export function useTrafficSearch({
   isRegex,
   caseSensitive,
   sessionId,
-}: UseTrafficSearchOptions): UseTrafficSearchResult {
-  const filterCriteria = useMemo(() => parseFilter(filterText), [filterText]);
-  const [deepMatchIds, setDeepMatchIds] = useState<Set<string> | null>(null);
-  const [bodySearching, setBodySearching] = useState(false);
+}: UseTrafficSearchOptions) {
+  const criteria = useMemo(() => parseFilter(filterText), [filterText]);
+  const source = pausedIndices ?? indices;
+  const candidates = useMemo(() => {
+    if (!(filterText || onlyMatched)) return source;
+    const shallow = { ...criteria, body: [], reqbody: [], header: [] };
+    return source.filter(
+      (idx) =>
+        (!onlyMatched || !!idx.hits?.length) &&
+        (!filterText || matchFlow(idx, shallow, isRegex, caseSensitive)),
+    );
+  }, [source, criteria, filterText, onlyMatched, isRegex, caseSensitive]);
 
-  useEffect(() => {
-    const resTerms = filterCriteria.body;
-    const reqTerms = filterCriteria.reqbody;
-    const headerTerms = filterCriteria.header;
-    if (resTerms.length === 0 && reqTerms.length === 0 && headerTerms.length === 0) {
-      setDeepMatchIds(null);
-      return;
-    }
-
-    let cancelled = false;
-    setBodySearching(true);
-
-    const run = async () => {
-      try {
-        const ids = new Set<string>();
-        const tasks: Promise<void>[] = [];
-        for (const term of resTerms) {
-          tasks.push(
-            searchFlowContent(term.value, "response", sessionId).then(({ matches }) => {
-              if (!cancelled) for (const id of matches) ids.add(id);
-            }),
-          );
-        }
-        for (const term of reqTerms) {
-          tasks.push(
-            searchFlowContent(term.value, "request", sessionId).then(({ matches }) => {
-              if (!cancelled) for (const id of matches) ids.add(id);
-            }),
-          );
-        }
-        for (const term of headerTerms) {
-          tasks.push(
-            searchFlowContent(term.value, "header", sessionId).then(({ matches }) => {
-              if (!cancelled) for (const id of matches) ids.add(id);
-            }),
-          );
-        }
-        await Promise.all(tasks);
-        if (!cancelled) setDeepMatchIds(ids);
-      } catch (_e) {
-        if (!cancelled) setDeepMatchIds(new Set());
-      } finally {
-        if (!cancelled) setBodySearching(false);
-      }
+  const [attempt, setAttempt] = useState(0);
+  const query = useMemo(() => {
+    const { body, reqbody, header } = criteria;
+    if (!(body.length || reqbody.length || header.length)) return null;
+    return {
+      filters: { response: body, request: reqbody, header },
+      sessionId,
+      caseSensitive,
+      attempt,
     };
+  }, [criteria, sessionId, caseSensitive, attempt]);
 
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, [filterCriteria.body, filterCriteria.reqbody, filterCriteria.header, sessionId]);
-
-  const filterCriteriaNoDeep = useMemo(
-    () => ({ ...filterCriteria, body: [], reqbody: [], header: [] }),
-    [filterCriteria],
+  // Keep results only for the current query. Replaced indices are new objects
+  // and will be checked again, even for a stream with an unchanged flow ID.
+  const [state, setState] = useState<{
+    query: typeof query;
+    results: Map<FlowIndex, boolean | null>;
+    failed: boolean;
+  } | null>(null);
+  const active = query && state?.query === query ? state : null;
+  const pending = useRef<AbortController | null>(null);
+  const window = useMemo(
+    () => (query ? candidates.slice(-SEARCH_WINDOW) : []),
+    [candidates, query],
+  );
+  const remaining = useMemo(
+    () => window.filter((idx) => !active?.results.has(idx)),
+    [window, active],
   );
 
-  const filteredIndices = useMemo(() => {
-    const sourceIndices = pausedIndices || indices;
-    // No active filter: keep the store array so a poll that did not change
-    // the list does not allocate another copy for the virtualizer.
-    if (!(onlyMatched || filterText) && deepMatchIds === null) return sourceIndices;
-    return sourceIndices.filter((idx) => {
-      if (onlyMatched && (!idx.hits || idx.hits.length === 0)) return false;
-      if (!filterText) return true;
-      if (deepMatchIds !== null && !deepMatchIds.has(idx.id)) return false;
-      return matchFlow(idx, filterCriteriaNoDeep, isRegex, caseSensitive);
-    });
-  }, [
-    pausedIndices,
-    indices,
-    onlyMatched,
-    filterText,
-    filterCriteriaNoDeep,
-    isRegex,
-    caseSensitive,
-    deepMatchIds,
-  ]);
+  useEffect(() => {
+    if (!query) setState(null);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [query]);
 
-  return { filteredIndices, bodySearching };
+  useEffect(() => {
+    if (!query || pending.current || !remaining.length || active?.failed) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const batch = remaining.slice(0, BATCH_SIZE);
+    const results = new Map(active?.results);
+    if (results.size + batch.length > SEARCH_WINDOW) {
+      const current = new Set(window);
+      for (const item of results.keys()) if (!current.has(item)) results.delete(item);
+    }
+    searchFlowContent(
+      query.filters,
+      batch.map((idx) => idx.id),
+      query.sessionId,
+      query.caseSensitive,
+      controller.signal,
+    )
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const checked = new Set(data.checked);
+        const matches = new Set(data.matches);
+        for (const idx of batch) {
+          results.set(idx, checked.has(idx.id) ? matches.has(idx.id) : null);
+        }
+        pending.current = null;
+        setState({ query, results, failed: false });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        pending.current = null;
+        setState({ query, results, failed: true });
+      });
+  }, [query, remaining, active, window]);
+
+  const filteredIndices = useMemo(
+    () => (query ? window.filter((idx) => active?.results.get(idx) === true) : candidates),
+    [query, window, active, candidates],
+  );
+  const checked = window.reduce(
+    (n, idx) => n + Number(typeof active?.results.get(idx) === "boolean"),
+    0,
+  );
+  return {
+    filteredIndices,
+    bodySearching: remaining.length > 0 && !active?.failed,
+    searchFailed: !!active?.failed,
+    coverage: query ? { checked, candidates: candidates.length } : null,
+    retry: () => setAttempt((value) => value + 1),
+  };
 }

@@ -1563,6 +1563,14 @@
       "url_copied": "URL copied to clipboard",
       "record_only_process": "Record only {{name}} traffic"
     },
+    "loaded_range": "Loaded {{loaded}} of {{total}} flows",
+    "checked_range": "Content checked for {{checked}} of {{candidates}} candidates",
+    "not_checked": "{{count}} unchecked or unavailable",
+    "content_literal": "Body and header terms use literal matching",
+    "search_failed": "Content search incomplete",
+    "search_retry": "Retry",
+    "searching": "Searching content…",
+    "partial_empty": "No matches within the checked range",
     "empty_search": "No matching requests",
     "file_not_found": "File not found",
     "filter": {

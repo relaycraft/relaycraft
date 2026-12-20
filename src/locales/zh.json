@@ -1563,6 +1563,14 @@
       "url_copied": "链接已复制",
       "record_only_process": "只记录 {{name}} 的流量"
     },
+    "loaded_range": "已加载 {{loaded}} / {{total}} 条",
+    "checked_range": "内容已检查 {{checked}} / {{candidates}} 条候选",
+    "not_checked": "{{count}} 条未检查或内容不可用",
+    "content_literal": "正文和请求头按字面搜索",
+    "search_failed": "内容搜索未完成",
+    "search_retry": "重试",
+    "searching": "正在搜索内容…",
+    "partial_empty": "已检查范围内没有匹配的请求",
     "empty_search": "没有匹配的请求",
     "file_not_found": "文件未找到",
     "filter": {

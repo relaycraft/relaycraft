@@ -71,6 +71,45 @@ def _detail_with_headers(req_headers=None, res_headers=None):
 
 
 class TestFlowDbQueryRepo(unittest.TestCase):
+    def test_loaded_window_handles_groups_case_and_unavailable_content(self):
+        conn = _create_conn()
+        self.addCleanup(conn.close)
+        db = _FakeDb(conn)
+        for fid, ref in (("old", "inline"), ("new", "compressed"), ("external", "file:a"),
+                         ("skipped", "skipped:999"), ("broken", "compressed"), ("other", "inline")):
+            conn.execute("INSERT INTO flow_indices VALUES (?, ?, ?)",
+                         (fid, "s2" if fid == "other" else "s1", 1))
+            data = {"request": {"headers": [{"name": "Host", "value": "Example"}]},
+                    "response": {"content": {"text": "Target"}}}
+            conn.execute("INSERT INTO flow_details VALUES (?, ?, 'inline', ?)",
+                         (fid, json.dumps(data), ref))
+        conn.execute("INSERT INTO flow_bodies VALUES ('new', 'response', ?)", (gzip.compress(b"DENY"),))
+        ids = ["old", "new", "external", "skipped", "broken", "other", "deleted"]
+        filters = {"header": [{"value": "host:example"}],
+                   "response": [{"value": "deny", "negative": True}]}
+        result = query_repo.search_loaded_flows(db, "s1", ids, filters)
+        self.assertEqual(result["matches"], ["old"])
+        self.assertEqual(set(result["checked"]), {"old", "new"})
+        filters["response"] = [{"value": "deny"}, {"value": "target"}]
+        self.assertEqual(set(query_repo.search_loaded_flows(db, "s1", ids, filters)["matches"]),
+                         {"old", "new"})
+        self.assertEqual(query_repo.search_loaded_flows(db, "s1", ids, filters, True)["matches"], [])
+        self.assertEqual(query_repo.search_loaded_flows(db, "s1", ["old"], filters)["matches"], ["old"])
+
+    def test_negative_body_search_distinguishes_omitted_and_empty_har_bodies(self):
+        conn = _create_conn()
+        self.addCleanup(conn.close)
+        for fid, size in (("omitted", 512), ("empty", 0)):
+            conn.execute("INSERT INTO flow_indices VALUES (?, 's1', 1)", (fid,))
+            data = {"response": {"content": {"size": size}}}
+            conn.execute("INSERT INTO flow_details(id, data) VALUES (?, ?)", (fid, json.dumps(data)))
+        result = query_repo.search_loaded_flows(
+            _FakeDb(conn), "s1", ["omitted", "empty"],
+            {"response": [{"value": "abc", "negative": True}]},
+        )
+        self.assertEqual(result["matches"], ["empty"])
+        self.assertEqual(result["checked"], ["empty"])
+
     def test_search_by_body_returns_empty_for_blank_keyword(self):
         conn = _create_conn()
         self.addCleanup(conn.close)

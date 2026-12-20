@@ -10,6 +10,7 @@ from ..flowdb import (
     search_by_header,
     search_by_url,
 )
+from ..flowdb.query_repo import search_loaded_flows
 from .errors import CORS_HEADERS, JSON_HEADERS
 
 
@@ -20,7 +21,11 @@ def _handle_search(monitor: Any, flow: Any, Response: Any) -> None:
     session_id_param = data.get("session_id", None)
     case_sensitive = bool(data.get("case_sensitive", False))
 
-    if not keyword:
+    if "flow_ids" in data:
+        result = search_loaded_flows(
+            monitor.db, session_id_param, data["flow_ids"], data.get("filters"), case_sensitive
+        )
+    elif not keyword:
         result = {"matches": [], "scanned": 0}
     elif search_type == "url":
         result = search_by_url(
