@@ -58,6 +58,23 @@ def _make_monitor():
 
 
 class TestHttpHandlersSmoke(unittest.TestCase):
+    def test_session_indices_are_read_only_and_separate_from_notifications(self):
+        monitor = _make_monitor()
+        monitor.db._get_session_id.return_value = "live"
+        with patch("core.http_handlers.realtime.get_indices", return_value=[{"id": "f1"}]) as read:
+            for sid in ("history", "live"):
+                flow = _make_flow(query={"session_id": sid})
+                handle_realtime_routes(monitor, flow, "relay_session_indices", _FakeResponse, _safe_json_default)
+                read.assert_called_with(monitor.db, session_id=sid, latest=sid == "live", limit=5000)
+                payload = json.loads(flow.response.content)
+                self.assertEqual(payload["indices"][0]["id"], "f1")
+                self.assertEqual(payload["is_active"], sid == "live")
+                self.assertNotIn("server_ts", payload)
+            flow = _make_flow()
+            handle_realtime_routes(monitor, flow, "relay_session_indices", _FakeResponse, _safe_json_default)
+            self.assertEqual(flow.response.status_code, 400)
+            monitor.db.drain_notifications.assert_not_called()
+
     def test_relay_poll_success_and_exception(self):
         monitor = _make_monitor()
         monitor.db.drain_notifications.return_value = []

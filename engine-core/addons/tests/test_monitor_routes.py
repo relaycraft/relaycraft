@@ -24,6 +24,7 @@ class TestMonitorRouteResolution(unittest.TestCase):
     def test_resolve_request_route_table_driven(self):
         monitor = object.__new__(TrafficMonitor)
         cases = [
+            ("GET", "/_relay/session/indices?session_id=s1", "127.0.0.1", "relay_session_indices"),
             ("GET", "/_relay/poll?since=0", "127.0.0.1", "relay_poll"),
             ("GET", "/_relay/detail?id=f1", "127.0.0.1", "relay_detail"),
             ("GET", "/_relay/sse?flow_id=f1", "127.0.0.1", "relay_sse"),

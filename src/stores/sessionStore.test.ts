@@ -3,7 +3,7 @@ import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { notify } from "../lib/notify";
 import { startImportPolling } from "../lib/session/importPolling";
-import { setPollTimestamp } from "../lib/traffic";
+import { resumeLiveWindow } from "../lib/traffic";
 import { type DbSession, useSessionStore } from "./sessionStore";
 import { useSettingsStore } from "./settingsStore";
 import { useTrafficStore } from "./trafficStore";
@@ -32,7 +32,7 @@ vi.mock("@tauri-apps/plugin-http", () => ({
 
 // Keep cross-store helpers inert
 vi.mock("../lib/traffic", () => ({
-  setPollTimestamp: vi.fn(),
+  resumeLiveWindow: vi.fn(),
   fetchFlowDetail: vi.fn(),
   getBackendPort: vi.fn(() => 9091),
 }));
@@ -80,6 +80,30 @@ describe("sessionStore", () => {
   });
 
   describe("fetchDbSessions", () => {
+    it("shares concurrent reads and repeats once after intervening changes", async () => {
+      let finish!: (response: Response) => void;
+      vi.mocked(tauriFetch)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(Response.json([makeSession("fresh")]));
+      const { fetchDbSessions } = useSessionStore.getState();
+      const requests = [
+        fetchDbSessions(),
+        fetchDbSessions(),
+        fetchDbSessions(true),
+        fetchDbSessions(true),
+      ];
+      expect(tauriFetch).toHaveBeenCalledOnce();
+      finish(Response.json([makeSession("stale")]));
+      await Promise.all(requests);
+      expect(tauriFetch).toHaveBeenCalledTimes(2);
+      expect(useSessionStore.getState().dbSessions[0].id).toBe("fresh");
+    });
+
     it("populates the session list without auto-selecting one", async () => {
       const sessions = [makeSession("s1"), makeSession("s2", { is_active: 1 })];
       (tauriFetch as any).mockResolvedValueOnce(okResponse(sessions));
@@ -115,19 +139,41 @@ describe("sessionStore", () => {
   });
 
   describe("switchDbSession", () => {
-    it("clears local traffic, loads indices and advances the poll timestamp", async () => {
-      useTrafficStore.setState({ indices: [{ id: "stale" } as any] } as any);
-      (tauriFetch as any)
-        .mockResolvedValueOnce(
-          okResponse({ indices: [{ id: "live-1", msg_ts: 1 }], server_ts: 4242 }),
+    it("ignores a slow session response after a later switch", async () => {
+      let finish!: (response: Response) => void;
+      vi.mocked(tauriFetch)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
         )
-        .mockResolvedValueOnce(okResponse([])); // trailing fetchDbSessions
+        .mockResolvedValueOnce(Response.json({ indices: [{ id: "new" }], server_ts: 2 }));
+      const store = useSessionStore.getState();
+      const first = store.switchDbSession("A");
+      await store.switchDbSession("B");
+      finish(Response.json({ indices: [{ id: "old" }], server_ts: 1 }));
+      await first;
+      expect(useSessionStore.getState().showSessionId).toBe("B");
+      expect(useTrafficStore.getState().getFlowIds()).toEqual(["new"]);
+    });
 
+    it("loads history without advancing live traffic or losing breakpoints", async () => {
+      useTrafficStore.setState({ indices: [{ id: "stale" } as any] } as any);
+      (tauriFetch as any).mockResolvedValueOnce(
+        okResponse({ indices: [{ id: "live-1", msg_ts: 1 }], server_ts: 4242 }),
+      );
+
+      useTrafficStore
+        .getState()
+        .updateInterceptedFlow("paused", { id: "paused" } as import("../types").Flow);
       await useSessionStore.getState().switchDbSession("s1");
 
       expect(useTrafficStore.getState().indices).toEqual([{ id: "live-1", msg_ts: 1 }]);
       expect(useSessionStore.getState().showSessionId).toBe("s1");
-      expect(setPollTimestamp).toHaveBeenCalledWith(4242, "");
+      expect(resumeLiveWindow).not.toHaveBeenCalled();
+      expect(vi.mocked(tauriFetch).mock.calls[0][0]).toContain("/session/indices?session_id=s1");
+      expect(useTrafficStore.getState().interceptedFlows.has("paused")).toBe(true);
       expect(useSessionStore.getState().loading).toBe(false);
     });
   });
@@ -155,7 +201,9 @@ describe("sessionStore", () => {
         dbSessions: [makeSession("only")],
         showSessionId: "only",
       });
-      (tauriFetch as any).mockResolvedValueOnce(okResponse({}));
+      vi.mocked(tauriFetch)
+        .mockResolvedValueOnce(Response.json({}))
+        .mockResolvedValueOnce(Response.json([]));
 
       await useSessionStore.getState().deleteDbSession("only");
 
@@ -168,7 +216,9 @@ describe("sessionStore", () => {
         dbSessions: [makeSession("a"), makeSession("b")],
         showSessionId: "a",
       });
-      (tauriFetch as any).mockResolvedValueOnce(okResponse({}));
+      vi.mocked(tauriFetch)
+        .mockResolvedValueOnce(Response.json({}))
+        .mockResolvedValueOnce(Response.json([makeSession("a")]));
 
       await useSessionStore.getState().deleteDbSession("b");
 

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchFlowDetail } from "../lib/traffic";
+import type { Flow } from "../types";
 import { useTrafficStore } from "./trafficStore";
 
 // Mock Tauri HTTP fetch
@@ -110,6 +111,48 @@ describe("trafficStore", () => {
     const result = await store.loadDetail("ws-1");
     expect(result).toEqual(wsFlow);
     expect(useTrafficStore.getState().detailCache.has("ws-1")).toBe(false); // Not cached
+  });
+
+  it("shares normal detail reads and prevents late selection and cache writes", async () => {
+    let finish!: (flow: Flow) => void;
+    vi.mocked(fetchFlowDetail).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const store = useTrafficStore.getState();
+    const first = store.selectFlow("old");
+    const duplicate = store.loadDetail("old");
+    expect(fetchFlowDetail).toHaveBeenCalledOnce();
+    store.clearLocal();
+    finish({ id: "old" } as Flow);
+    await first;
+    expect(await duplicate).toBeNull();
+    expect(useTrafficStore.getState().selectedLoading).toBe(false);
+    expect(useTrafficStore.getState().selectedFlow).toBeNull();
+    expect(useTrafficStore.getState().detailCache.size).toBe(0);
+  });
+
+  it("keeps the newer selection loading while an older read finishes", async () => {
+    let finish!: (flow: Flow) => void;
+    vi.mocked(fetchFlowDetail)
+      .mockResolvedValueOnce({ id: "A" } as Flow)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+    const store = useTrafficStore.getState();
+    const a = store.selectFlow("A");
+    const b = store.selectFlow("B");
+    await a;
+    expect(useTrafficStore.getState().selectedLoading).toBe(true);
+    finish({ id: "B" } as Flow);
+    await b;
+    expect(useTrafficStore.getState().selectedFlow?.id).toBe("B");
+    expect(useTrafficStore.getState().selectedLoading).toBe(false);
   });
 
   it("should select flow", async () => {

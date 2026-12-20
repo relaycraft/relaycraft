@@ -32,7 +32,7 @@ from .importers import (
     _handle_import_session,
     _handle_import_session_file,
 )
-from .realtime import _handle_detail, _handle_poll, _handle_sse, _handle_ws_inject
+from .realtime import _handle_detail, _handle_poll, _handle_session_indices, _handle_sse, _handle_ws_inject
 
 
 def _dispatch(route_map: dict, route_key: str, monitor: Any, flow: Any, Response: Any) -> bool:
@@ -55,6 +55,7 @@ def handle_realtime_routes(
     safe_json_default: Callable[[Any], str],
 ) -> bool:
     route_map = {
+        "relay_session_indices": lambda: _handle_session_indices(monitor, flow, Response),
         "relay_poll": lambda: _handle_poll(monitor, flow, Response, safe_json_default),
         "relay_detail": lambda: _handle_detail(monitor, flow, Response, safe_json_default),
         "relay_sse": lambda: _handle_sse(monitor, flow, Response, safe_json_default),

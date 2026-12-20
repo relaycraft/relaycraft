@@ -100,6 +100,14 @@ class TestFlowIndexCursor(unittest.TestCase):
             ),
         )
 
+    def test_live_snapshot_reads_the_tail_in_display_order(self):
+        for fid in ("a", "b", "c"):
+            self._insert(fid, 1)
+        self._insert("d", 2)
+        self._insert("other", 3, "s2")
+        rows = get_indices(self.db, session_id="s1", limit=2, latest=True)
+        self.assertEqual([row["id"] for row in rows], ["c", "d"])
+
     def _assert_same_rows(self, **kwargs):
         expected = _legacy_get_indices(self.db, **kwargs)
         actual = get_indices(self.db, **kwargs)

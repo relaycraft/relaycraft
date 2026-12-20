@@ -6,7 +6,8 @@ import { create } from "zustand";
 import { Logger } from "../lib/logger";
 import { notify } from "../lib/notify";
 import { startImportPolling } from "../lib/session/importPolling";
-import { setPollTimestamp } from "../lib/traffic";
+import { resumeLiveWindow } from "../lib/traffic";
+import { readSessionSummaries, readSessionWindow } from "../lib/traffic/sessionReader";
 import type { Session, SessionMetadata } from "../types/session";
 import { useSettingsStore } from "./settingsStore";
 import { useTrafficStore } from "./trafficStore";
@@ -45,7 +46,7 @@ interface SessionStore {
   importHar: () => Promise<void>;
   closeSession: () => void;
   // Database session management
-  fetchDbSessions: () => Promise<void>;
+  fetchDbSessions: (afterChange?: boolean) => Promise<void>;
   switchDbSession: (sessionId: string) => Promise<void>;
   deleteDbSession: (sessionId: string) => Promise<void>;
   deleteAllDbSessions: () => Promise<void>;
@@ -61,6 +62,9 @@ function reportExport(successKey: string, incompleteFlows = 0) {
   }
 }
 
+let switchGeneration = 0;
+let refresh: { port: number; repeat: boolean; promise: Promise<void> } | null = null;
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   currentSession: null,
   loading: false,
@@ -69,98 +73,59 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   showSessionId: null, // Initially null, will be set to writing session on first fetch
   loadingSessions: false,
 
-  // Fetch database sessions from backend
-  fetchDbSessions: async () => {
-    // Only show loading for the very first fetch
-    if (get().dbSessions.length === 0) {
-      set({ loadingSessions: true });
+  // Readers share an in-flight request. A mutation requires a fresh read
+  // after that request, even when several mutations finish together.
+  fetchDbSessions: (afterChange = false) => {
+    const port = useSettingsStore.getState().config.proxy_port;
+    if (refresh?.port === port) {
+      if (afterChange) refresh.repeat = true;
+      return refresh.promise;
     }
-    try {
-      const port = useSettingsStore.getState().config.proxy_port;
-      const response = await tauriFetch(`http://127.0.0.1:${port}/_relay/sessions`, {
-        cache: "no-store",
-      });
-      if (response.ok) {
-        const sessions: DbSession[] = await response.json();
-        for (const session of sessions) {
-          if (typeof session.metadata === "string") {
-            try {
-              session.metadata = JSON.parse(session.metadata);
-            } catch {
-              session.metadata = undefined;
-            }
+    const task = { port, repeat: false, promise: Promise.resolve() };
+    refresh = task;
+    task.promise = (async () => {
+      if (!get().dbSessions.length) set({ loadingSessions: true });
+      do {
+        task.repeat = false;
+        try {
+          const sessions = await readSessionSummaries(port);
+          if (task !== refresh || port !== useSettingsStore.getState().config.proxy_port) break;
+          if (!task.repeat && JSON.stringify(sessions) !== JSON.stringify(get().dbSessions)) {
+            set({ dbSessions: sessions });
           }
+        } catch (error) {
+          Logger.error("Failed to fetch sessions:", error);
         }
-
-        // Only update state if data actually changed
-        const currentSessions = get().dbSessions;
-        const hasChanged = JSON.stringify(sessions) !== JSON.stringify(currentSessions);
-
-        if (hasChanged) {
-          const currentShowId = get().showSessionId;
-          // If no current selection, don't auto-set it on initial load
-          const newShowId = currentShowId || null;
-
-          set({
-            dbSessions: sessions,
-            showSessionId: newShowId,
-          });
-        }
+      } while (task === refresh && task.repeat);
+      if (task === refresh) {
+        refresh = null;
+        if (get().loadingSessions) set({ loadingSessions: false });
       }
-    } catch (error) {
-      Logger.error("Failed to fetch sessions:", error);
-    } finally {
-      // Only reset loading if it was actually loading
-      if (get().loadingSessions) {
-        set({ loadingSessions: false });
-      }
-    }
+    })();
+    return task.promise;
   },
 
   // Switch to a different database session (view only, backend continues writing to active session)
   switchDbSession: async (sessionId: string) => {
+    const generation = ++switchGeneration;
+    const view = useTrafficStore.getState().viewGeneration;
     set({ loading: true });
     try {
       const port = useSettingsStore.getState().config.proxy_port;
 
-      // Load the session data for viewing (limit initial load to prevent OOM)
-      const response = await tauriFetch(
-        `http://127.0.0.1:${port}/_relay/poll?session_id=${sessionId}&since=0&limit=5000`,
-        {
-          cache: "no-store",
-        },
-      );
-
-      if (response.ok) {
-        const data = await response.json();
-        // Clear frontend data and load session indices
-        useTrafficStore.getState().clearLocal();
-        if (data.indices && data.indices.length > 0) {
-          useTrafficStore.getState().addIndices(data.indices);
-        }
-        // Update which session we're viewing
-        set({ showSessionId: sessionId });
-
-        // Set poll timestamp to the latest loaded flow so subsequent polls
-        // only fetch newer data (not re-fetch everything since epoch).
-        if (data.server_ts && data.server_ts > 0) {
-          setPollTimestamp(
-            data.server_ts,
-            typeof data.server_id === "string" ? data.server_id : "",
-          );
-        } else {
-          setPollTimestamp(0);
-        }
-
-        Logger.info(`Switched to view session: ${sessionId}`);
-      }
-
-      // Re-fetch session list
-      get().fetchDbSessions();
+      const knownActive = get().dbSessions.some((s) => s.id === sessionId && s.is_active === 1);
+      const snapshot = await readSessionWindow(port, sessionId, knownActive);
+      if (generation !== switchGeneration || view !== useTrafficStore.getState().viewGeneration)
+        return;
+      useTrafficStore.getState().clearLocal(true);
+      useTrafficStore.getState().addIndices(snapshot.indices);
+      set({ showSessionId: sessionId });
+      if (snapshot.isLive) resumeLiveWindow(snapshot.indices);
     } catch (error) {
       Logger.error("Failed to switch session:", error);
+      if (generation === switchGeneration) notify.error(i18next.t("session.read_failed"));
     } finally {
-      set({ loading: false });
+      if (generation === switchGeneration) set({ loading: false });
     }
   },
 
@@ -185,6 +150,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           if (nextSession) {
             await get().switchDbSession(nextSession.id);
           } else {
+            useTrafficStore.getState().clearLocal();
             set({ showSessionId: null });
           }
         }
@@ -193,6 +159,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         set((state) => ({
           dbSessions: state.dbSessions.filter((s) => s.id !== sessionId),
         }));
+        await get().fetchDbSessions(true);
       }
     } catch (error) {
       Logger.error("Failed to delete session:", error);
@@ -215,7 +182,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         Logger.info(`All historical sessions cleared. Count: ${data.count || 0}`);
 
         // Refresh session list
-        await get().fetchDbSessions();
+        await get().fetchDbSessions(true);
 
         // Switch to active session or ensure selection
         const sessions = get().dbSessions;
@@ -269,7 +236,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         set({ showSessionId: null });
 
         // Refresh session list
-        await get().fetchDbSessions();
+        await get().fetchDbSessions(true);
 
         notify.success(i18next.t("database.reset_success"));
       } else {
@@ -401,11 +368,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
           Logger.info(`Session imported started: session_id=${session_id}, status=${status}`);
 
-          useTrafficStore.getState().clearLocal();
+          useTrafficStore.getState().clearLocal(true);
 
           if (session_id) {
             set({ showSessionId: session_id });
-            await get().fetchDbSessions();
+            await get().fetchDbSessions(true);
 
             startImportPolling(
               useSessionStore.getState,
@@ -522,11 +489,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
           Logger.info(`HAR import started: session_id=${session_id}, status=${status}`);
 
-          useTrafficStore.getState().clearLocal();
+          useTrafficStore.getState().clearLocal(true);
 
           if (session_id) {
             set({ showSessionId: session_id });
-            await get().fetchDbSessions();
+            await get().fetchDbSessions(true);
             Logger.info(`Imported HAR into new session: ${session_id}`);
 
             startImportPolling(
@@ -558,8 +525,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const sessionToClear = dbSessions.find((s) => s.id === targetId);
     const isHistorical = sessionToClear && sessionToClear.is_active === 0;
 
-    // Clear frontend traffic state
-    useTrafficStore.getState().clearLocal();
+    // Historical clearing must leave live breakpoints accessible.
+    useTrafficStore.getState().clearLocal(isHistorical);
 
     // Clear backend database
     const port = useSettingsStore.getState().config.proxy_port;
@@ -574,7 +541,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (response.ok && isHistorical) {
         await get().deleteDbSession(targetId);
       } else {
-        await get().fetchDbSessions();
+        await get().fetchDbSessions(true);
       }
     } catch (err) {
       Logger.error("Failed to clear backend session:", err);

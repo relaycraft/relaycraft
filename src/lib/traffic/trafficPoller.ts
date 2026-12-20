@@ -4,14 +4,13 @@
  */
 
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
-import i18n from "../../i18n";
-import { useNotificationStore } from "../../stores/notificationStore";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useTrafficStore } from "../../stores/trafficStore";
 import type { FlowIndex } from "../../types";
 import { formatError, Logger } from "../logger";
 import { fetchFlowDetail } from "./flowService";
 import { getBackendPort } from "./portState";
+import { forwardNotifications } from "./sessionReader";
 
 export { getBackendPort } from "./portState";
 
@@ -19,8 +18,12 @@ let pollInterval: number | null = null;
 let lastTimestamp = 0;
 let lastId = "";
 let isPolling = false;
+let cursorGeneration = 0;
+let writingId: string | undefined;
+let needsRefresh = false;
 
 export function setPollTimestamp(ts: number, id = "") {
+  ++cursorGeneration;
   lastTimestamp = ts;
   lastId = id;
 }
@@ -41,13 +44,27 @@ export function startPollInterval() {
 }
 
 export function resetTimestamp() {
-  lastTimestamp = 0;
-  lastId = "";
+  writingId = undefined;
+  needsRefresh = false;
+  setPollTimestamp(0);
+}
+
+// A poll may have arrived while the live snapshot was in transit. Rewind
+// when needed to fill that gap, but never skip outstanding breakpoints.
+export function resumeLiveWindow(indices: FlowIndex[]) {
+  const tail = indices[indices.length - 1];
+  const ts = tail?.msg_ts ?? 0;
+  const id = tail?.id ?? "";
+  if (ts < lastTimestamp || (ts === lastTimestamp && id < lastId)) {
+    setPollTimestamp(ts, id);
+  }
 }
 
 export async function pollTraffic(): Promise<void> {
   if (isPolling) return;
   isPolling = true;
+  const generation = cursorGeneration;
+  const view = useTrafficStore.getState().viewGeneration;
 
   try {
     const pollUrl = `http://127.0.0.1:${getBackendPort()}/_relay/poll`;
@@ -58,10 +75,25 @@ export async function pollTraffic(): Promise<void> {
       cache: "no-store",
     });
 
+    if (!response.ok) needsRefresh = true;
     if (response.ok) {
       const data = await response.json();
 
-      if (data.server_ts) {
+      forwardNotifications(data.notifications);
+      if (generation !== cursorGeneration) return;
+      const activeId = data.writing_session_id;
+      const switched = activeId && writingId && activeId !== writingId;
+      if (typeof activeId === "string") writingId = activeId;
+      if (switched || needsRefresh) {
+        needsRefresh = false;
+        useSessionStore.getState().fetchDbSessions(true);
+      }
+      if (switched) {
+        // The old cursor may be ahead of the new session's first request.
+        setPollTimestamp(0);
+        return;
+      }
+      if (typeof data.server_ts === "number") {
         if (data.indices && Array.isArray(data.indices) && data.indices.length > 0) {
           const indices: FlowIndex[] = data.indices.map((idx: any) => ({
             id: idx.id,
@@ -98,42 +130,25 @@ export async function pollTraffic(): Promise<void> {
 
           const { dbSessions, showSessionId } = useSessionStore.getState();
           const writingSession = dbSessions.find((s) => s.is_active === 1);
-          const isViewingCurrent = !writingSession || writingSession.id === showSessionId;
-
-          if (isViewingCurrent) {
+          const isViewingCurrent =
+            !showSessionId || showSessionId === (activeId ?? writingSession?.id);
+          if (isViewingCurrent && view === useTrafficStore.getState().viewGeneration) {
             useTrafficStore.getState().addIndices(indices);
+          }
 
-            const interceptedIndices = indices.filter((idx) => idx.isIntercepted);
-            for (const idx of interceptedIndices) {
-              const existing = useTrafficStore.getState().interceptedFlows.get(idx.id);
-              if (!existing) {
-                const flow = await fetchFlowDetail(idx.id);
-                if (flow) {
-                  useTrafficStore.getState().updateInterceptedFlow(idx.id, flow);
-                }
-              }
-            }
+          // Breakpoints belong to the live capture, even while browsing history.
+          for (const idx of indices) {
+            if (!idx.isIntercepted || useTrafficStore.getState().interceptedFlows.has(idx.id))
+              continue;
+            const flow = await fetchFlowDetail(idx.id);
+            if (generation !== cursorGeneration) return;
+            if (flow) useTrafficStore.getState().updateInterceptedFlow(idx.id, flow);
           }
         }
 
-        lastTimestamp = data.server_ts;
-        lastId = typeof data.server_id === "string" ? data.server_id : "";
-
-        if (data.notifications && data.notifications.length > 0) {
-          try {
-            for (const n of data.notifications) {
-              useNotificationStore.getState().addNotification({
-                title: i18n.t(n.title_key, n.params ?? {}) as string,
-                message: i18n.t(n.message_key, n.params ?? {}) as string,
-                type: n.type ?? "info",
-                category: "system",
-                priority: n.priority ?? "normal",
-                source: "database",
-              });
-            }
-          } catch (e) {
-            Logger.error(`Failed to load notificationStore: ${e}`);
-          }
+        if (view === useTrafficStore.getState().viewGeneration) {
+          lastTimestamp = data.server_ts;
+          lastId = typeof data.server_id === "string" ? data.server_id : "";
         }
       }
     } else if (response.status === 500) {
@@ -148,6 +163,7 @@ export async function pollTraffic(): Promise<void> {
       Logger.error(`Polling error: ${response.status}`);
     }
   } catch (error) {
+    needsRefresh = true;
     const errorMsg = formatError(error);
     if (!(errorMsg.includes("Load Failed") || errorMsg.includes("Connection refused"))) {
       Logger.error("Traffic Poll Failed:", {

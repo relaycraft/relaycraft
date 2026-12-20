@@ -22,6 +22,7 @@ interface TrafficStore {
 
   /** Flow indices - lightweight metadata for list display */
   indices: FlowIndex[];
+  viewGeneration: number;
 
   /** Detail cache - LRU cached full flow data */
   detailCache: Map<string, Flow>;
@@ -59,7 +60,7 @@ interface TrafficStore {
   selectFlow: (id: string | null) => void;
 
   /** Clear local state only (for switching sessions) */
-  clearLocal: () => void;
+  clearLocal: (keepBreakpoints?: boolean) => void;
 
   /** Get flow IDs (for compatibility) */
   getFlowIds: () => string[];
@@ -80,10 +81,12 @@ const MAX_INDICES = 50000;
 // Generation counter for selectFlow — prevents stale async responses from
 // overwriting the result of a more recent selection.
 let selectGeneration = 0;
+const pendingDetails = new Map<string, Promise<Flow | null>>();
 
 export const useTrafficStore = create<TrafficStore>((set, get) => ({
   // ========== Initial State ==========
   indices: [],
+  viewGeneration: 0,
   detailCache: new Map(),
   cacheOrder: [],
   interceptedFlows: new Map(),
@@ -126,50 +129,40 @@ export const useTrafficStore = create<TrafficStore>((set, get) => ({
       }
     }
 
-    // Load from backend
-    set({ selectedLoading: true });
-    try {
-      const flow = await fetchFlowDetail(id);
-      if (flow) {
-        // Don't cache dynamic streaming flows - they need fresh data
-        if (flow._rc?.isWebsocket || flow._rc?.isSse) {
+    const existing = pendingDetails.get(id);
+    if (existing && !forceRefresh) return existing;
+    const generation = get().viewGeneration;
+    const request = fetchFlowDetail(id)
+      .then((flow) => {
+        if (generation !== get().viewGeneration) return null;
+        if (!flow || flow._rc?.isWebsocket || flow._rc?.isSse || flow._rc?.intercept?.intercepted) {
           return flow;
         }
-
-        // Add to cache for non-WebSocket flows
+        if (pendingDetails.get(id) !== request) return null;
         set((state) => {
           const newCache = new Map(state.detailCache);
-          const newOrder = [...state.cacheOrder, id];
-
-          // LRU eviction
-          while (newOrder.length > config.maxDetailCache) {
-            const oldest = newOrder.shift()!;
-            newCache.delete(oldest);
-          }
-
+          const newOrder = [...state.cacheOrder.filter((key) => key !== id), id];
           newCache.set(id, flow);
-
-          return {
-            detailCache: newCache,
-            cacheOrder: newOrder,
-          };
+          while (newOrder.length > config.maxDetailCache) newCache.delete(newOrder.shift()!);
+          return { detailCache: newCache, cacheOrder: newOrder };
         });
-
-        return get().detailCache.get(id) || null;
-      }
-      return null;
-    } finally {
-      set({ selectedLoading: false });
-    }
+        return flow;
+      })
+      .finally(() => {
+        if (pendingDetails.get(id) === request) pendingDetails.delete(id);
+      });
+    pendingDetails.set(id, request);
+    return request;
   },
 
   prefetchDetails: async (ids) => {
-    const { detailCache, config } = get();
+    const { detailCache, config, viewGeneration } = get();
 
     // Only prefetch if not already cached
     const toPrefetch = ids.filter((id) => !detailCache.has(id)).slice(0, config.prefetchCount);
 
     for (const id of toPrefetch) {
+      if (viewGeneration !== get().viewGeneration) return;
       await get().loadDetail(id);
     }
   },
@@ -185,25 +178,26 @@ export const useTrafficStore = create<TrafficStore>((set, get) => ({
 
     const generation = ++selectGeneration;
     set({ selectedLoading: true });
-    const flow = await get().loadDetail(id);
-
-    // Discard if a newer selectFlow call has already taken over
-    if (generation !== selectGeneration) return;
-
-    set({
-      selectedFlow: flow,
-      selectedLoading: false,
-    });
+    try {
+      const flow = await get().loadDetail(id);
+      if (generation === selectGeneration) set({ selectedFlow: flow });
+    } finally {
+      if (generation === selectGeneration) set({ selectedLoading: false });
+    }
   },
 
-  clearLocal: () => {
-    set({
+  clearLocal: (keepBreakpoints = false) => {
+    ++selectGeneration;
+    pendingDetails.clear();
+    set((state) => ({
+      viewGeneration: state.viewGeneration + 1,
       indices: [],
       detailCache: new Map(),
       cacheOrder: [],
-      interceptedFlows: new Map(),
+      interceptedFlows: keepBreakpoints ? state.interceptedFlows : new Map(),
       selectedFlow: null,
-    });
+      selectedLoading: false,
+    }));
   },
 
   getFlowIds: () => {

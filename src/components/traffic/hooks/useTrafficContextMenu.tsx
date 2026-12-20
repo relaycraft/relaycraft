@@ -8,12 +8,12 @@ import {
   Terminal,
   Workflow,
 } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { generateCurlCommand } from "../../../lib/curl";
 import { Logger } from "../../../lib/logger";
 import { notify } from "../../../lib/notify";
-import { fetchFlowDetail, replayRequest } from "../../../lib/traffic";
+import { replayRequest } from "../../../lib/traffic";
 import { useCaptureScopeStore } from "../../../stores/captureScopeStore";
 import { useComposerStore } from "../../../stores/composerStore";
 import {
@@ -72,10 +72,14 @@ export function useTrafficContextMenu() {
     setBreakpointModal({ isOpen: false, url: "", method: "GET" });
   }, []);
 
+  const menuGeneration = useRef(0);
+  const viewGeneration = useTrafficStore((state) => state.viewGeneration);
   const handleContextMenu = useCallback(
     async (e: React.MouseEvent, index: FlowIndex) => {
       e.preventDefault();
       e.stopPropagation();
+      const generation = ++menuGeneration.current;
+      setMenuTargetFlow(null);
       setMenuTargetIndex(index);
       setMenuPosition({ x: e.clientX, y: e.clientY });
       setMenuVisible(true);
@@ -84,24 +88,31 @@ export function useTrafficContextMenu() {
       // Load full flow detail on demand
       setIsLoadingDetail(true);
       try {
-        const flow = await fetchFlowDetail(index.id);
+        const flow = await useTrafficStore.getState().loadDetail(index.id);
+        if (generation !== menuGeneration.current) return;
         setMenuTargetFlow(flow);
       } catch (error) {
         Logger.error("Failed to load flow detail for context menu:", error);
-        setMenuTargetFlow(null);
+        if (generation === menuGeneration.current) setMenuTargetFlow(null);
       } finally {
-        setIsLoadingDetail(false);
+        if (generation === menuGeneration.current) setIsLoadingDetail(false);
       }
     },
     [indices],
   );
 
   const handleCloseMenu = useCallback(() => {
+    ++menuGeneration.current;
+    setIsLoadingDetail(false);
     setMenuVisible(false);
     setPausedIndices(null);
     setMenuTargetFlow(null);
     setMenuTargetIndex(null);
   }, []);
+
+  useEffect(() => {
+    if (viewGeneration > 0) handleCloseMenu();
+  }, [viewGeneration, handleCloseMenu]);
 
   // Context menu items - some are disabled until flow detail loads
   const contextMenuItems: ContextMenuItem[] = menuTargetIndex

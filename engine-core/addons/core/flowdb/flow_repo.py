@@ -350,6 +350,7 @@ def get_indices(
     since: float = 0,
     limit: int = None,
     since_id: str = None,
+    latest: bool = False,
 ) -> List[Dict]:
     """Get flow indices for polling.
 
@@ -370,7 +371,13 @@ def get_indices(
     def _query(conn):
         t1 = time_module.time()
 
-        if since_id:
+        if latest:
+            query = """
+                SELECT * FROM flow_indices WHERE session_id = ?
+                ORDER BY msg_ts DESC, id DESC
+            """
+            params = [session_id]
+        elif since_id:
             query = """
                 SELECT * FROM flow_indices
                 WHERE session_id = ? AND (msg_ts, id) > (?, ?)
@@ -390,6 +397,8 @@ def get_indices(
             params.append(limit)
 
         rows = conn.execute(query, params).fetchall()
+        if latest:
+            rows.reverse()
         t2 = time_module.time()
 
         result = []

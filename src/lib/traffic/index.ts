@@ -5,6 +5,7 @@
  * public API consumed by stores and components.
  */
 
+import { useSessionStore } from "../../stores/sessionStore";
 import { useTrafficStore } from "../../stores/trafficStore";
 import { Logger } from "../logger";
 import { setBackendPort } from "./portState";
@@ -33,6 +34,7 @@ export {
   wsInjectFrame,
 } from "./flowService";
 export { getBackendPort } from "./portState";
+export { resumeLiveWindow } from "./trafficPoller";
 export { createNewSession, resetSessionFlag, setPollTimestamp };
 
 export async function startTrafficMonitor(port: number = 9090) {
@@ -57,6 +59,8 @@ export async function startTrafficMonitor(port: number = 9090) {
     } catch (err) {
       Logger.error("Failed to create new session on proxy start:", err);
     }
+  } else {
+    useSessionStore.getState().fetchDbSessions(true);
   }
 
   pollTraffic();

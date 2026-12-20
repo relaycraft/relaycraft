@@ -1,26 +1,14 @@
 import { notify } from "../notify";
 
-/**
- * Minimal session-store surface needed by import polling.
- * Structural (rather than importing sessionStore) so this lib module stays
- * dependency-free and sessionStore can call it without an import cycle.
- */
 export interface ImportPollingSessionState {
   fetchDbSessions: () => Promise<void>;
-  dbSessions: Array<{ id: string; metadata?: unknown }>;
+  dbSessions: Array<{ id: string; metadata?: { status?: string; error_message?: string } }>;
   showSessionId: string | null;
+  loading: boolean;
   switchDbSession: (sessionId: string) => Promise<void>;
 }
 
-/**
- * Start polling session metadata during a background import.
- *
- * Polls every second, refreshing the session list and the traffic view.
- * On completion (or timeout after 600 polls / ~10 min), stops polling
- * and shows a notification.
- *
- * Returns a cleanup function that clears the interval.
- */
+/** Refresh only the visible import, without overlapping slow list requests. */
 export function startImportPolling(
   getState: () => ImportPollingSessionState,
   sessionId: string,
@@ -28,41 +16,33 @@ export function startImportPolling(
   errorMessage: string,
 ): () => void {
   let pollCount = 0;
-  const maxPolls = 600;
+  let stopped = false;
+  let checking = false;
+  const stop = () => {
+    stopped = true;
+    clearInterval(interval);
+  };
 
   const interval = setInterval(async () => {
-    const { fetchDbSessions, dbSessions, showSessionId, switchDbSession } = getState();
-
-    await fetchDbSessions();
-    const currentSess = dbSessions.find((s) => s.id === sessionId);
-
-    let md: Record<string, any> = {};
+    if (checking || stopped) return;
+    checking = true;
     try {
-      md =
-        typeof currentSess?.metadata === "string"
-          ? JSON.parse(currentSess.metadata)
-          : currentSess?.metadata || {};
-    } catch {}
-
-    if (!currentSess || md.status !== "importing" || pollCount > maxPolls) {
-      clearInterval(interval);
-
-      if (showSessionId === sessionId) {
+      await getState().fetchDbSessions();
+      if (stopped) return;
+      const { dbSessions, showSessionId, loading, switchDbSession } = getState();
+      const session = dbSessions.find((s) => s.id === sessionId);
+      const status = session?.metadata?.status;
+      const finished = status === "ready" || status === "error";
+      if (!session || finished || ++pollCount >= 600) stop();
+      if (session && !loading && showSessionId === sessionId && (finished || pollCount % 3 === 0)) {
         await switchDbSession(sessionId);
       }
-
-      if (md.status === "ready") {
-        notify.success(successMessage);
-      } else if (md.status === "error") {
-        notify.error(`${errorMessage}: ${md.error_message || "Unknown error"}`);
-      }
-    } else {
-      if (pollCount % 3 === 0 && showSessionId === sessionId) {
-        await switchDbSession(sessionId);
-      }
+      if (status === "ready") notify.success(successMessage);
+      if (status === "error") notify.error(errorMessage);
+    } finally {
+      checking = false;
     }
-    pollCount++;
   }, 1000);
 
-  return () => clearInterval(interval);
+  return stop;
 }

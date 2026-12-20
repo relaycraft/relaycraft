@@ -49,18 +49,22 @@ export function SessionSwitcher() {
   const dropdownRef = useRef<HTMLDivElement>(null);
   const portalRef = useRef<HTMLDivElement>(null);
 
-  // Fetch sessions on mount
+  // Full summaries aggregate all sessions. Live routing uses the writing ID
+  // from the traffic stream and does not depend on this timer.
   useEffect(() => {
     fetchDbSessions();
   }, [fetchDbSessions]);
 
-  // Periodically refresh session list to update flow counts
   useEffect(() => {
-    const interval = setInterval(() => {
-      fetchDbSessions();
-    }, 2000); // Refresh every 2 seconds
+    if (isOpen) fetchDbSessions();
+    const interval = setInterval(
+      () => {
+        fetchDbSessions();
+      },
+      isOpen ? 2000 : 30000,
+    );
     return () => clearInterval(interval);
-  }, [fetchDbSessions]);
+  }, [fetchDbSessions, isOpen]);
 
   // Update position when opening
   useEffect(() => {
@@ -281,9 +285,7 @@ export function SessionSwitcher() {
                         </div>
                         <div className="flex items-center gap-1.5 text-[10px] font-medium font-mono text-muted-foreground/50">
                           <div className="flex items-center gap-0.5">
-                            <span className="opacity-90">
-                              {session.flow_count > 0 ? session.flow_count : 0}
-                            </span>
+                            <span className="opacity-90">{Math.max(0, session.flow_count)}</span>
                             <span className="text-[9px] opacity-60">flows</span>
                           </div>
                           <span className="opacity-30">•</span>

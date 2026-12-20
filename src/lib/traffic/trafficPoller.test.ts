@@ -9,6 +9,7 @@ import {
   hasActivePoll,
   pollTraffic,
   resetTimestamp,
+  resumeLiveWindow,
   setPollTimestamp,
   startPollInterval,
 } from "./trafficPoller";
@@ -154,6 +155,32 @@ describe("trafficPoller", () => {
     expect(useTrafficStore.getState().indices).toHaveLength(0);
   });
 
+  it("delivers breakpoints in history without adding live rows", async () => {
+    useSessionStore.setState({ showSessionId: "history" });
+    vi.mocked(tauriFetch).mockResolvedValueOnce(
+      Response.json({
+        writing_session_id: "live",
+        server_ts: 2,
+        indices: [makeIndex({ isIntercepted: true })],
+      }),
+    );
+    vi.mocked(fetchFlowDetail).mockResolvedValueOnce({
+      id: "flow-1",
+    } as import("../../types").Flow);
+    await pollTraffic();
+    expect(useTrafficStore.getState().indices).toHaveLength(0);
+    expect(useTrafficStore.getState().interceptedFlows.has("flow-1")).toBe(true);
+  });
+
+  it("rewinds only to close a gap when returning to live traffic", async () => {
+    setPollTimestamp(500, "b");
+    resumeLiveWindow([makeIndex({ msg_ts: 400, id: "tail" }) as import("../../types").FlowIndex]);
+    resumeLiveWindow([makeIndex({ msg_ts: 600, id: "newer" }) as import("../../types").FlowIndex]);
+    vi.mocked(tauriFetch).mockResolvedValueOnce(Response.json({ server_ts: 400, indices: [] }));
+    await pollTraffic();
+    expect(vi.mocked(tauriFetch).mock.calls[0][0]).toContain("since=400&since_id=tail");
+  });
+
   it("fetches detail for newly intercepted flows", async () => {
     const flow = { id: "flow-1", _rc: { isWebsocket: false } };
     (fetchFlowDetail as any).mockResolvedValueOnce(flow);
@@ -203,12 +230,14 @@ describe("trafficPoller", () => {
   it("recovers after a 500 response so later polls still run", async () => {
     (tauriFetch as any)
       .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ err: "x" }) })
-      .mockResolvedValueOnce(okResponse({ server_ts: 10, indices: [makeIndex()] }));
+      .mockResolvedValueOnce(okResponse({ server_ts: 10, indices: [makeIndex()] }))
+      .mockResolvedValueOnce(okResponse([]));
 
     await pollTraffic();
     await pollTraffic();
 
-    expect(tauriFetch).toHaveBeenCalledTimes(2);
+    expect(tauriFetch).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(tauriFetch).mock.calls[2][0]).toContain("/_relay/sessions");
     expect(useTrafficStore.getState().indices).toHaveLength(1);
   });
 
@@ -219,8 +248,11 @@ describe("trafficPoller", () => {
     expect(useTrafficStore.getState().indices).toHaveLength(0);
 
     // Next poll still works
-    (tauriFetch as any).mockResolvedValueOnce(okResponse({ server_ts: 5, indices: [] }));
+    (tauriFetch as any)
+      .mockResolvedValueOnce(okResponse({ server_ts: 5, indices: [] }))
+      .mockResolvedValueOnce(okResponse([]));
     await pollTraffic();
-    expect(tauriFetch).toHaveBeenCalledTimes(2);
+    expect(tauriFetch).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(tauriFetch).mock.calls[2][0]).toContain("/_relay/sessions");
   });
 });

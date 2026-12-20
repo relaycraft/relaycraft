@@ -54,7 +54,7 @@ export function WSMessagesPanel({ t, flow, activeTab, onResendFrame }: WSMessage
       const { loadDetail, selectedFlow } = useTrafficStore.getState();
       if (!selectedFlow) return;
       const refreshedFlow = await loadDetail(selectedFlow.id, true);
-      if (refreshedFlow) {
+      if (refreshedFlow && useTrafficStore.getState().selectedFlow === selectedFlow) {
         useTrafficStore.setState({ selectedFlow: refreshedFlow });
       }
     } finally {

@@ -649,6 +649,8 @@ class TrafficMonitor:
             return "relay_sessions_get"
         if "/_relay/sessions" in path and method == "POST":
             return "relay_sessions_post"
+        if path.split("?", 1)[0] == "/_relay/session/indices" and method == "GET":
+            return "relay_session_indices"
         if "/_relay/session/new" in path and method == "POST":
             return "relay_session_new"
         if "/_relay/session/activate" in path:

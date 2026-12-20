@@ -34,7 +34,7 @@ export async function createNewSession(): Promise<string | null> {
       const data = await response.json();
       const newSessionId = data.id;
       Logger.info(`Created new session: ${newSessionId}`);
-      await useSessionStore.getState().fetchDbSessions();
+      await useSessionStore.getState().fetchDbSessions(true);
       useSessionStore.setState({ showSessionId: newSessionId });
       return newSessionId;
     }

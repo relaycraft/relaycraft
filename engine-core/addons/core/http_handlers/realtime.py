@@ -3,7 +3,55 @@ from typing import Any, Callable
 
 from ..flowdb import get_detail, get_indices
 from .. import sse_processor
-from .errors import make_error_response
+from .errors import JSON_HEADERS, make_error_response
+
+
+def _format_indices(db_indices):
+    indices = []
+    for idx in db_indices:
+        indices.append(
+            {
+                "id": idx.get("id"),
+                "method": idx.get("method", ""),
+                "url": idx.get("url", ""),
+                "host": idx.get("host", ""),
+                "path": idx.get("path", ""),
+                "status": idx.get("status", 0),
+                "httpVersion": idx.get("http_version", ""),
+                "contentType": idx.get("content_type", ""),
+                "startedDateTime": idx.get("started_datetime", ""),
+                "time": idx.get("time", 0),
+                "size": idx.get("size", 0),
+                "clientIp": idx.get("client_ip", ""),
+                "appName": idx.get("app_name", ""),
+                "appDisplayName": idx.get("app_display_name", ""),
+                "pid": idx.get("pid"),
+                "processName": idx.get("process_name", "") or "",
+                "hasError": bool(idx.get("has_error")),
+                "hasRequestBody": bool(idx.get("has_request_body")),
+                "hasResponseBody": bool(idx.get("has_response_body")),
+                "isWebsocket": bool(idx.get("is_websocket")),
+                "isSse": bool(idx.get("is_sse")),
+                "websocketFrameCount": idx.get("websocket_frame_count", 0),
+                "isIntercepted": bool(idx.get("is_intercepted")),
+                "hits": idx.get("hits", []),
+                "msg_ts": idx.get("msg_ts"),
+            }
+        )
+
+    return indices
+
+
+def _handle_session_indices(monitor, flow, Response):
+    """Read the visible session without draining notifications or moving a cursor."""
+    session_id = flow.request.query.get("session_id")
+    if not session_id:
+        flow.response = Response.make(400, b'{"error":"Missing session id"}', JSON_HEADERS)
+        return
+    active = monitor.db._get_session_id() == session_id
+    rows = get_indices(monitor.db, session_id=session_id, limit=5000, latest=active)
+    payload = {"indices": _format_indices(rows), "is_active": active}
+    flow.response = Response.make(200, json.dumps(payload, ensure_ascii=False).encode(), JSON_HEADERS)
 
 
 def _handle_poll(monitor: Any, flow: Any, Response: Any, safe_json_default: Callable[[Any], str]) -> None:
@@ -30,37 +78,7 @@ def _handle_poll(monitor: Any, flow: Any, Response: Any, safe_json_default: Call
             since_id=since_id,
         )
 
-        indices = []
-        for idx in db_indices:
-            indices.append(
-                {
-                    "id": idx.get("id"),
-                    "method": idx.get("method", ""),
-                    "url": idx.get("url", ""),
-                    "host": idx.get("host", ""),
-                    "path": idx.get("path", ""),
-                    "status": idx.get("status", 0),
-                    "httpVersion": idx.get("http_version", ""),
-                    "contentType": idx.get("content_type", ""),
-                    "startedDateTime": idx.get("started_datetime", ""),
-                    "time": idx.get("time", 0),
-                    "size": idx.get("size", 0),
-                    "clientIp": idx.get("client_ip", ""),
-                    "appName": idx.get("app_name", ""),
-                    "appDisplayName": idx.get("app_display_name", ""),
-                    "pid": idx.get("pid"),
-                    "processName": idx.get("process_name", "") or "",
-                    "hasError": bool(idx.get("has_error")),
-                    "hasRequestBody": bool(idx.get("has_request_body")),
-                    "hasResponseBody": bool(idx.get("has_response_body")),
-                    "isWebsocket": bool(idx.get("is_websocket")),
-                    "isSse": bool(idx.get("is_sse")),
-                    "websocketFrameCount": idx.get("websocket_frame_count", 0),
-                    "isIntercepted": bool(idx.get("is_intercepted")),
-                    "hits": idx.get("hits", []),
-                    "msg_ts": idx.get("msg_ts"),
-                }
-            )
+        indices = _format_indices(db_indices)
 
         # Cursor is the last row in (msg_ts, id) order, not the max timestamp.
         # Rows that share that timestamp and sort after this id still need to
@@ -78,6 +96,9 @@ def _handle_poll(monitor: Any, flow: Any, Response: Any, safe_json_default: Call
             "server_id": server_id,
             "notifications": monitor.db.drain_notifications(),
         }
+        writing_session = monitor.db._get_session_id()
+        if isinstance(writing_session, str):
+            response_data["writing_session_id"] = writing_session
         json_str = json.dumps(response_data, default=safe_json_default, ensure_ascii=False)
         flow.response = Response.make(
             200,
