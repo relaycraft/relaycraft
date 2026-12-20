@@ -125,6 +125,8 @@ def update_session_import_status(
 ) -> bool:
     """Update background import status metadata for a session."""
     updates: Dict[str, Any] = {"status": status}
+    if status == "ready":
+        updates["importedAt"] = int(time.time() * 1000)
     if error_message is not None:
         updates["error_message"] = error_message
     return update_session_metadata(db, session_id, updates)
@@ -197,9 +199,12 @@ def delete_session(db, session_id: str) -> bool:
         if active_row:
             return False
 
+        with conn:
+            deleted = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        if not deleted.rowcount:
+            return False
+        db._pending_writes.pop(session_id, None)
         delete_body_files(db, session_id)
-        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        conn.commit()
 
     return True
 

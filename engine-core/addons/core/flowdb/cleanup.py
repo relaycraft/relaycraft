@@ -1,12 +1,13 @@
 """Cleanup and maintenance helpers for FlowDatabase."""
 
+import json
 import os
+import re
 import shutil
 import sqlite3
 import time
-from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .schema import Config
 
@@ -31,15 +32,28 @@ def _delete_flows(conn, flow_ids: Sequence[str]) -> int:
     return deleted
 
 
-def _collect_flow_targets(rows) -> Tuple[List[str], Dict[str, List[str]]]:
-    flow_ids: List[str] = []
-    session_flows: Dict[str, List[str]] = defaultdict(list)
-    for row in rows:
-        flow_id = row["id"]
-        session_id = row["session_id"]
-        flow_ids.append(flow_id)
-        session_flows[session_id].append(flow_id)
-    return flow_ids, session_flows
+def get_import_retention(metadata) -> Tuple[bool, Optional[float]]:
+    """Return whether cleanup must wait and the local import completion time."""
+    if not metadata:
+        return False, None
+    try:
+        parsed = json.loads(metadata) if isinstance(metadata, str) else metadata
+    except (TypeError, json.JSONDecodeError):
+        return False, None
+    if not isinstance(parsed, dict):
+        return False, None
+
+    imported_at = parsed.get("importedAt")
+    if (
+        isinstance(imported_at, (int, float))
+        and not isinstance(imported_at, bool)
+        and imported_at > 0
+    ):
+        imported_ts = imported_at / 1000.0
+    else:
+        imported_ts = None
+    pending = parsed.get("status") in ("importing", "error") and imported_ts is None
+    return pending, imported_ts
 
 
 def run_wal_checkpoint(db, mode: str = "PASSIVE"):
@@ -77,68 +91,62 @@ def run_cleanup(db):
         cleanup_start = time.time()
         deleted_flows = 0
         deleted_sessions = 0
+        # No filesystem deletion until the entire cleanup transaction commits.
+        pending_imports = set()
+        with conn:
+            age_threshold = time.time() - Config.MAX_FLOW_AGE_DAYS * 86400
+            sessions = conn.execute("SELECT id, metadata FROM sessions").fetchall()
+            for row in sessions:
+                sid = row["id"]
+                pending, imported_at = get_import_retention(row["metadata"])
+                if pending or sid in db._pending_writes:
+                    pending_imports.add(sid)
+                    continue
+                if Config.MAX_FLOW_AGE_DAYS <= 0:
+                    continue
+                if imported_at is not None and imported_at >= age_threshold:
+                    continue
+                # Fetch only expired IDs using the session/time index.
+                cutoff = "" if imported_at is not None else " AND msg_ts < ?"
+                args = (sid,) if imported_at is not None else (sid, age_threshold)
+                while True:
+                    rows = conn.execute(
+                        "SELECT id FROM flow_indices WHERE session_id = ?" + cutoff + " LIMIT 500",
+                        args,
+                    ).fetchall()
+                    if not rows:
+                        break
+                    deleted_flows += _delete_flows(conn, [item["id"] for item in rows])
 
-        if Config.MAX_FLOW_AGE_DAYS > 0:
-            age_threshold = time.time() - (Config.MAX_FLOW_AGE_DAYS * 24 * 60 * 60)
-            old_flows = conn.execute(
-                """
-                SELECT id, session_id FROM flow_indices
-                WHERE msg_ts < ?
-                """,
-                (age_threshold,),
-            ).fetchall()
-
-            if old_flows:
-                db.logger.info(
-                    f"Deleting {len(old_flows)} flows older than {Config.MAX_FLOW_AGE_DAYS} days"
-                )
-                flow_ids, session_flows = _collect_flow_targets(old_flows)
-                for session_id, session_flow_ids in session_flows.items():
-                    delete_body_files(db, session_id, session_flow_ids)
-                deleted_flows += _delete_flows(conn, flow_ids)
-
-        total_count = conn.execute("SELECT COUNT(*) FROM flow_indices").fetchone()[0]
-
-        if total_count > Config.MAX_TOTAL_FLOWS:
+            total_count = conn.execute("SELECT COUNT(*) FROM flow_indices").fetchone()[0]
             excess = total_count - Config.MAX_TOTAL_FLOWS
-            db.logger.info(
-                f"Total flows ({total_count}) exceeds limit ({Config.MAX_TOTAL_FLOWS}), "
-                f"deleting {excess} oldest flows"
-            )
-            old_flows = conn.execute(
-                """
-                SELECT id, session_id FROM flow_indices
-                ORDER BY msg_ts ASC
-                LIMIT ?
-                """,
-                (excess,),
-            ).fetchall()
-            flow_ids, session_flows = _collect_flow_targets(old_flows)
-            for session_id, session_flow_ids in session_flows.items():
-                delete_body_files(db, session_id, session_flow_ids)
-            deleted_flows += _delete_flows(conn, flow_ids)
+            if excess > 0:
+                # Preserve the original cutoff. Never substitute another session
+                # when a pending import is among the oldest rows.
+                rows = conn.execute(
+                    "SELECT id, session_id FROM flow_indices ORDER BY msg_ts ASC LIMIT ?",
+                    (excess,),
+                ).fetchall()
+                deleted_flows += _delete_flows(
+                    conn, [row["id"] for row in rows if row["session_id"] not in pending_imports]
+                )
 
-        conn.execute(
-            """
-            UPDATE sessions SET flow_count = (
-                SELECT COUNT(*) FROM flow_indices WHERE session_id = sessions.id
-            )
-            """
-        )
+            conn.execute("""
+                UPDATE sessions SET flow_count = (
+                    SELECT COUNT(*) FROM flow_indices WHERE session_id = sessions.id
+                )
+            """)
+            expired_sessions = [
+                row["id"] for row in conn.execute(
+                    "SELECT id FROM sessions WHERE id != 'default' AND is_active = 0 AND flow_count = 0"
+                ) if row["id"] not in pending_imports
+            ]
+            conn.executemany("DELETE FROM sessions WHERE id = ?", [(sid,) for sid in expired_sessions])
 
-        empty_sessions = conn.execute(
-            """
-            SELECT id FROM sessions
-            WHERE id != 'default'
-            AND is_active = 0
-            AND flow_count = 0
-            """
-        ).fetchall()
-
-        for row in empty_sessions:
-            from .session_repo import delete_session
-            delete_session(db, row["id"])
-            deleted_sessions += 1
+        deleted_sessions = len(expired_sessions)
+        for sid in expired_sessions:
+            delete_body_files(db, sid)
+        delete_unreferenced_body_files(db)
 
         db_size_mb = 0
         try:
@@ -181,7 +189,6 @@ def run_cleanup(db):
             except Exception as e:
                 db.logger.debug(f"Integrity check failed: {e}")
 
-        conn.commit()
 
         if deleted_flows > max(1000, total_count * 0.1):
             db.logger.info(f"Running VACUUM after deleting {deleted_flows} flows...")
@@ -208,53 +215,64 @@ def run_cleanup(db):
             )
 
 
-def delete_body_files(db, session_id: str, flow_ids: List[str] = None):
-    """Delete body files for given flows or entire session directory."""
-    session_dir = Path(db.body_dir) / session_id
-
-    if not session_dir.exists():
+def delete_body_files(db, session_id: str):
+    """Remove a committed, cleared session directory under the writer lock."""
+    if not session_id or Path(session_id).name != session_id or session_id in (".", ".."):
         return
+    session_dir = Path(db.body_dir) / session_id
+    try:
+        shutil.rmtree(session_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        db.logger.warning(f"Could not remove body directory {session_dir}: {e}")
 
-    if flow_ids is None:
-        try:
-            shutil.rmtree(session_dir)
-            db.logger.debug(f"Removed session directory: {session_dir}")
-        except Exception as e:
-            db.logger.error(f"Error removing session directory {session_dir}: {e}")
-    else:
-        for flow_id in flow_ids:
-            for suffix in ["_r.dat", "_s.dat", "_req.dat", "_res.dat"]:
-                filepath = session_dir / f"{flow_id}{suffix}"
-                if filepath.exists():
-                    try:
-                        filepath.unlink()
-                    except OSError:
-                        pass
+
+def delete_unreferenced_body_files(db) -> int:
+    """Collect unreferenced generations per directory under the writer lock."""
+    body_path = Path(db.body_dir)
+    deleted = 0
+    for directory in body_path.glob("*"):
+        if not directory.is_dir() or directory.is_symlink() or directory.name in db._pending_writes:
+            continue
+        rows = db._get_conn().execute(
+            """SELECT request_body_ref, response_body_ref FROM flow_details
+               WHERE session_id = ? AND
+                 (request_body_ref LIKE 'file:%' OR response_body_ref LIKE 'file:%')""",
+            (directory.name,),
+        )
+        referenced = {ref[5:] for row in rows for ref in row if ref and ref.startswith("file:")}
+        for filepath in directory.glob("*.dat"):
+            if not re.fullmatch(r".+_(?:[rs]|req|res|(?:req|res)_[0-9a-f]{32})\.dat", filepath.name):
+                continue
+            if filepath.name in referenced:
+                continue
+            try:
+                filepath.unlink()
+                deleted += 1
+            except OSError as e:
+                db.logger.debug(f"Failed to delete unreferenced body file {filepath}: {e}")
+    return deleted
 
 
 def clear_session(db, session_id: str = None):
-    """Clear all flows in a session."""
+    """Clear a session, invalidating any writes that started before the clear."""
     session_id = db._get_session_id(session_id)
-    delete_body_files(db, session_id)
-
+    if not session_id:
+        return
     with db._lock:
         conn = db._get_conn()
-        conn.execute("DELETE FROM flow_bodies WHERE session_id = ?", (session_id,))
-        conn.execute("DELETE FROM flow_details WHERE session_id = ?", (session_id,))
-        conn.execute("DELETE FROM flow_indices WHERE session_id = ?", (session_id,))
-
-        conn.execute(
-            """
-            UPDATE sessions SET
-                flow_count = 0,
-                total_size = 0,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (time.time(), session_id),
-        )
-
-        conn.commit()
+        with conn:
+            conn.execute("DELETE FROM flow_bodies WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM flow_details WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM flow_indices WHERE session_id = ?", (session_id,))
+            updated = conn.execute(
+                "UPDATE sessions SET flow_count = 0, total_size = 0, updated_at = ? WHERE id = ?",
+                (time.time(), session_id),
+            )
+        if updated.rowcount:
+            db._pending_writes.pop(session_id, None)
+            delete_body_files(db, session_id)
 
 
 def get_stats(db) -> Dict:

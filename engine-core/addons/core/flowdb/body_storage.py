@@ -1,6 +1,8 @@
 """Body storage helpers for flow persistence."""
 
 import gzip
+import os
+import uuid
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -36,14 +38,23 @@ def process_body(
         compressed = gzip.compress(body.encode("utf-8"))
         return compressed, "compressed"
 
-    # Large - store as file
-    filename = f"{flow_id}_{body_type[0]}.dat"
+    # Large - store as a new generation so failed DB commits keep old references valid.
+    direction = {"request": "req", "response": "res"}.get(body_type)
+    if direction is None:
+        raise ValueError(f"Unknown body type: {body_type}")
+    filename = f"body_{direction}_{uuid.uuid4().hex}.dat"
     session_dir = Path(body_dir) / session_id
     session_dir.mkdir(parents=True, exist_ok=True)
 
     filepath = session_dir / filename
-    with gzip.open(filepath, "wt", encoding="utf-8") as f:
-        f.write(body)
+    temp_path = session_dir / f".{filename}.tmp"
+    try:
+        with gzip.open(temp_path, "wt", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(temp_path, filepath)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
 
     return None, f"file:{filename}"
 

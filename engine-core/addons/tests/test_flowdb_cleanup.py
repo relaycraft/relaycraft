@@ -19,6 +19,7 @@ class _FakeDb:
     def __init__(self, conn: sqlite3.Connection, db_path: str, body_dir: str):
         self._conn = conn
         self._lock = threading.RLock()
+        self._pending_writes = {}
         self.logger = MagicMock()
         self.db_path = db_path
         self.body_dir = body_dir
@@ -109,31 +110,19 @@ class TestFlowDbCleanup(unittest.TestCase):
         conn.commit()
 
         db = _FakeDb(conn, self.db_path, self.body_dir)
-        deleted_body_groups = []
+        for fid, sid, _ in flow_rows:
+            directory = os.path.join(self.body_dir, sid)
+            os.makedirs(directory, exist_ok=True)
+            with open(os.path.join(directory, f"{fid}_r.dat"), "wb") as file:
+                file.write(b"sample")
+            conn.execute("UPDATE flow_details SET response_body_ref = ? WHERE id = ?",
+                         (f"file:{fid}_r.dat", fid))
+        conn.commit()
+        with patch.object(Config, "MAX_FLOW_AGE_DAYS", 1):
+            cleanup.run_cleanup(db)
 
-        def mock_delete_body_files(_db, session_id, flow_ids=None):
-            deleted_body_groups.append((session_id, list(flow_ids or [])))
-
-        original = (
-            Config.MAX_FLOW_AGE_DAYS,
-            Config.MAX_TOTAL_FLOWS,
-            Config.MAX_DB_SIZE_MB,
-        )
-        try:
-            Config.MAX_FLOW_AGE_DAYS = 1
-            Config.MAX_TOTAL_FLOWS = 100000
-            Config.MAX_DB_SIZE_MB = 100000
-            with patch(
-                "core.flowdb.cleanup.delete_body_files",
-                side_effect=mock_delete_body_files,
-            ):
-                cleanup.run_cleanup(db)
-        finally:
-            Config.MAX_FLOW_AGE_DAYS, Config.MAX_TOTAL_FLOWS, Config.MAX_DB_SIZE_MB = original
-
-        by_session = {sid: set(ids) for sid, ids in deleted_body_groups}
-        self.assertEqual(by_session.get("s1"), set(old_s1_ids))
-        self.assertEqual(by_session.get("s2"), set(old_s2_ids))
+        self.assertEqual(os.listdir(os.path.join(self.body_dir, "s1")), ["live_1_r.dat"])
+        self.assertEqual(os.listdir(os.path.join(self.body_dir, "s2")), [])
 
         index_ids = {row["id"] for row in conn.execute("SELECT id FROM flow_indices")}
         detail_ids = {row["id"] for row in conn.execute("SELECT id FROM flow_details")}

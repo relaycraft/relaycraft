@@ -29,6 +29,7 @@ from .flowdb.cleanup import (
     run_wal_checkpoint as _run_wal_checkpoint,
     run_cleanup as _run_cleanup,
     delete_body_files as _delete_body_files,
+    get_import_retention,
 )
 from .utils import setup_logging
 
@@ -55,6 +56,7 @@ class FlowDatabase:
         # Write lock for write operations.
         # Use RLock so maintenance paths can safely call helpers that also lock.
         self._lock = threading.RLock()
+        self._pending_writes = {}
         # Separate lock for cleanup
         self._cleanup_lock = threading.Lock()
 
@@ -234,15 +236,16 @@ class FlowDatabase:
 
     def _load_body(self, conn, flow_id: str, session_id: str, ref: str, body_type: str,
                    compressed_bodies: Dict = None) -> Optional[str]:
-        return load_body(
-            conn=conn,
-            body_dir=self.body_dir,
-            flow_id=flow_id,
-            session_id=session_id,
-            ref=ref,
-            body_type=body_type,
-            compressed_bodies=compressed_bodies,
-        )
+        with self._lock:
+            return load_body(
+                conn=conn,
+                body_dir=self.body_dir,
+                flow_id=flow_id,
+                session_id=session_id,
+                ref=ref,
+                body_type=body_type,
+                compressed_bodies=compressed_bodies,
+            )
 
     # ==================== Cleanup ====================
 
@@ -256,37 +259,24 @@ class FlowDatabase:
         now = time.time()
         cutoff_time = now - (max_age_days * 24 * 60 * 60)
 
-        rows = conn.execute("""
-            SELECT id FROM sessions
-            WHERE is_active = 0
-            AND created_at < ?
-            ORDER BY created_at DESC
-            LIMIT -1 OFFSET ?
-        """, (cutoff_time, keep_count)).fetchall()
-
-        if not rows:
-            return 0
-
-        session_ids = [row[0] for row in rows]
-        deleted_count = 0
-
-        for session_id in session_ids:
-            try:
-                flow_ids = [
-                    row[0] for row in conn.execute(
-                        "SELECT id FROM flow_indices WHERE session_id = ?", (session_id,)
-                    )
-                ]
-                _delete_body_files(self, session_id, flow_ids)
-                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-                deleted_count += 1
-            except Exception as e:
-                self.logger.debug(f"Failed to delete expired session: {e}")
-
-        if deleted_count > 0:
-            conn.commit()
-
-        return deleted_count
+        with self._lock:
+            rows = conn.execute("""
+                SELECT id, metadata FROM sessions
+                WHERE is_active = 0 AND created_at < ?
+                ORDER BY created_at DESC LIMIT -1 OFFSET ?
+            """, (cutoff_time, keep_count)).fetchall()
+            expired = []
+            for row in rows:
+                pending, imported_at = get_import_retention(row["metadata"])
+                if pending or (imported_at is not None and imported_at >= cutoff_time):
+                    continue
+                if row["id"] not in self._pending_writes:
+                    expired.append(row["id"])
+            with conn:
+                conn.executemany("DELETE FROM sessions WHERE id = ?", [(sid,) for sid in expired])
+            for sid in expired:
+                _delete_body_files(self, sid)
+            return len(expired)
 
     # ==================== Notifications ====================
 

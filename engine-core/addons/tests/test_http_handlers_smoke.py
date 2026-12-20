@@ -211,7 +211,10 @@ class TestHttpHandlersSmoke(unittest.TestCase):
             self.assertEqual(flow.response.status_code, 500)
 
     def test_relay_import_session_success_and_exception(self):
-        with patch("core.http_handlers.importers.create_session", return_value="s_imported"):
+        with (
+            patch("core.http_handlers.importers.create_session", return_value="s_imported"),
+            patch("core.http_handlers.importers.store_flows_batch", return_value=1),
+        ):
             monitor = _make_monitor()
             monitor._build_session_indices = MagicMock(return_value=[{"id": "f1"}])
             payload = json.dumps([{"id": "f1", "msg_ts": 1.0}]).encode("utf-8")
@@ -227,6 +230,51 @@ class TestHttpHandlersSmoke(unittest.TestCase):
             flow = _make_flow(content=payload, method="POST")
             handle_import_routes(monitor, flow, "relay_import_session", _FakeResponse)
             self.assertEqual(flow.response.status_code, 500)
+
+    def test_relay_file_export_success_and_failure(self):
+        for route in ("relay_export_session", "relay_export_har"):
+            with self.subTest(route=route):
+                monitor = _make_monitor()
+                flow = _make_flow(query={"path": "/tmp/test-export", "session_id": "s1"})
+                with patch("core.http_handlers.data.export_to_file_iter") as export:
+                    handled = handle_data_routes(
+                        monitor, flow, route, _FakeResponse, _safe_json_default
+                    )
+                    self.assertTrue(handled)
+                    self.assertEqual(flow.response.status_code, 200)
+                    export.assert_called_once()
+
+                flow = _make_flow(query={"path": "/tmp/test-export", "session_id": "s1"})
+                with patch(
+                    "core.http_handlers.data.export_to_file_iter",
+                    side_effect=RuntimeError("export incomplete"),
+                ):
+                    handle_data_routes(
+                        monitor, flow, route, _FakeResponse, _safe_json_default
+                    )
+                    self.assertEqual(flow.response.status_code, 500)
+
+    def test_relay_memory_export_return_shapes_are_unchanged(self):
+        monitor = _make_monitor()
+        with patch(
+            "core.http_handlers.data.get_all_flows", return_value=[{"id": "f1"}]
+        ):
+            flow = _make_flow(query={"session_id": "s1"})
+            handle_data_routes(
+                monitor,
+                flow,
+                "relay_export_session",
+                _FakeResponse,
+                _safe_json_default,
+            )
+            self.assertEqual(json.loads(flow.response.content), [{"id": "f1"}])
+
+            flow = _make_flow(query={"session_id": "s1"})
+            handle_data_routes(
+                monitor, flow, "relay_export_har", _FakeResponse, _safe_json_default
+            )
+            body = json.loads(flow.response.content)
+            self.assertEqual(body["log"]["entries"], [{"id": "f1"}])
 
     def test_cert_serve_success_and_exception(self):
         monitor = _make_monitor()

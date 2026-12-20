@@ -2,7 +2,9 @@
 
 import json
 import time
-from typing import Dict, List, Optional, Tuple
+import uuid
+from contextlib import contextmanager
+from typing import Dict, List, Optional
 
 from .body_storage import get_placeholder
 
@@ -43,65 +45,67 @@ def build_flow_data_clean(flow_data: Dict, req_ref: str, res_ref: str) -> str:
     return json.dumps(flow_copy, ensure_ascii=False, default=decimal_default)
 
 
-def store_flow(db, flow_data: Dict, session_id: str = None, update_session_ts: bool = True) -> bool:
-    """Store a flow with tiered body storage."""
-    t0 = time.time()
+@contextmanager
+def _preparing_write(db, session_id, flow_id=None):
+    """Protect files being prepared outside the SQL lock from orphan collection."""
+    token = object()
+    with db._lock:
+        if flow_id:
+            # A stream can finish after the active capture session has changed.
+            owner = db._get_conn().execute(
+                "SELECT session_id FROM flow_indices WHERE id = ?", (flow_id,)
+            ).fetchone()
+            if owner:
+                session_id = owner[0]
+        pending = db._pending_writes.setdefault(session_id, set())
+        pending.add(token)
+    try:
+        yield session_id, pending
+    finally:
+        with db._lock:
+            pending.remove(token)
+            if not pending and db._pending_writes.get(session_id) is pending:
+                del db._pending_writes[session_id]
 
-    session_id = db._get_session_id(session_id)
-    if not session_id:
-        return False
 
+def _prepare_flow(db, flow_data, session_id):
     flow_id = flow_data.get("id")
-    if not flow_id:
-        return False
-
+    if not isinstance(flow_id, str) or not flow_id.strip():
+        raise ValueError("Imported flow is missing a valid id")
     index_data = extract_index(db, flow_data, session_id)
-
     req = flow_data.get("request") or {}
     res = flow_data.get("response") or {}
     req_body, req_ref = db._process_body(
-        flow_id,
-        session_id,
-        (req.get("postData") or {}).get("text", ""),
-        "request",
+        flow_id, session_id, (req.get("postData") or {}).get("text", ""), "request"
     )
     res_body, res_ref = db._process_body(
-        flow_id,
-        session_id,
-        (res.get("content") or {}).get("text", ""),
-        "response",
+        flow_id, session_id, (res.get("content") or {}).get("text", ""), "response"
     )
-
     detail_json = build_flow_data_clean(flow_data, req_ref, res_ref)
+    return flow_id, session_id, index_data, detail_json, req_body, req_ref, res_body, res_ref
 
-    with db._lock:
-        conn = db._get_conn()
-        try:
-            insert_flow_rows(
-                db,
-                conn,
-                flow_id,
-                session_id,
-                index_data,
-                detail_json,
-                req_body,
-                req_ref,
-                res_body,
-                res_ref,
-            )
 
+def store_flow(db, flow_data: Dict, session_id: str = None, update_session_ts: bool = True) -> bool:
+    """Store a flow with tiered body storage."""
+    t0 = time.time()
+    session_id = db._get_session_id(session_id)
+    flow_id = flow_data.get("id")
+    if not session_id or not flow_id:
+        return False
+
+    conn = db._get_conn()
+    with _preparing_write(db, session_id, flow_id) as (session_id, pending):
+        prepared = _prepare_flow(db, flow_data, session_id)
+        with db._lock, conn:
+            if db._pending_writes.get(session_id) is not pending:
+                return False  # Session was cleared during preparation.
+            insert_flow_rows(db, conn, *prepared)
             if update_session_ts:
                 conn.execute(
                     "UPDATE sessions SET updated_at = ? WHERE id = ?",
                     (time.time(), session_id),
                 )
-
-            conn.commit()
-            db._last_write_ts = time.time()
-
-        except Exception as e:
-            conn.rollback()
-            raise e
+        db._last_write_ts = time.time()
 
     elapsed_ms = (time.time() - t0) * 1000
     if elapsed_ms > 200:
@@ -122,11 +126,13 @@ def insert_flow_rows(
     req_ref: str,
     res_body,
     res_ref: str,
+    replace: bool = True,
 ):
     """Execute the INSERT statements for one flow (no commit, no lock)."""
+    insert_sql = "INSERT OR REPLACE" if replace else "INSERT"
     conn.execute(
-        """
-        INSERT OR REPLACE INTO flow_indices (
+        f"""
+        {insert_sql} INTO flow_indices (
             id, session_id, method, url, host, path, status, http_version,
             content_type, started_datetime, time, size, client_ip,
             app_name, app_display_name, pid, process_name,
@@ -165,100 +171,103 @@ def insert_flow_rows(
         ),
     )
 
-    conn.execute(
+    detail_upsert = (
         """
-        INSERT OR REPLACE INTO flow_details
+        ON CONFLICT(id) DO UPDATE SET
+            data = excluded.data,
+            request_body_ref = excluded.request_body_ref,
+            response_body_ref = excluded.response_body_ref
+        WHERE flow_details.session_id = excluded.session_id
+        """
+        if replace
+        else ""
+    )
+    result = conn.execute(
+        f"""
+        INSERT INTO flow_details
         (id, session_id, data, request_body_ref, response_body_ref)
         VALUES (?, ?, ?, ?, ?)
+        {detail_upsert}
         """,
         (flow_id, session_id, detail_json, req_ref, res_ref),
     )
 
-    if req_ref == "compressed" and req_body:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO flow_bodies
-            (id, flow_id, session_id, type, data, original_size)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (f"{flow_id}_req", flow_id, session_id, "request", req_body, len(req_body)),
-        )
+    if result.rowcount != 1:
+        raise ValueError("Cannot move a flow between sessions")
 
-    if res_ref == "compressed" and res_body:
+    for body_type, body, ref, suffix in (
+        ("request", req_body, req_ref, "req"),
+        ("response", res_body, res_ref, "res"),
+    ):
         conn.execute(
-            """
-            INSERT OR REPLACE INTO flow_bodies
-            (id, flow_id, session_id, type, data, original_size)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (f"{flow_id}_res", flow_id, session_id, "response", res_body, len(res_body)),
+            "DELETE FROM flow_bodies WHERE flow_id = ? AND type = ?",
+            (flow_id, body_type),
         )
+        if ref == "compressed" and body:
+            conn.execute(
+                f"""
+                {insert_sql} INTO flow_bodies
+                (id, flow_id, session_id, type, data, original_size)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (f"{flow_id}_{suffix}", flow_id, session_id, body_type, body, len(body)),
+            )
+
+
+def _allocate_import_flow_id(conn, flow_id: str) -> str:
+    while conn.execute("SELECT 1 FROM flow_indices WHERE id = ?", (flow_id,)).fetchone():
+        flow_id = str(uuid.uuid4())
+    return flow_id
+
+
+def _remap_import_flow_id(flow_data: Dict, original_id: str, new_id: str) -> None:
+    if original_id == new_id:
+        return
+    flow_data["id"] = new_id
+    rc = flow_data.get("_rc") or {}
+    for frame in rc.get("websocketFrames") or []:
+        if not isinstance(frame, dict) or frame.get("flowId") != original_id:
+            continue
+        frame["flowId"] = new_id
+        frame_id = frame.get("id")
+        if isinstance(frame_id, str) and frame_id.startswith(f"{original_id}-"):
+            frame["id"] = f"{new_id}{frame_id[len(original_id):]}"
+    for event in rc.get("sseEvents") or []:
+        if isinstance(event, dict) and event.get("flowId") == original_id:
+            event["flowId"] = new_id
 
 
 def store_flows_batch(db, flows: List[Dict], session_id: str, batch_size: int = 500) -> int:
-    """Bulk-insert multiple flows into a session with minimal commits."""
+    """Bulk-insert imported flows without replacing an existing global flow ID."""
     if not flows or not session_id:
         return 0
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
 
     t0 = time.time()
     stored = 0
-    errors = 0
 
-    prepared: List[Tuple] = []
-    for flow_data in flows:
-        flow_id = flow_data.get("id")
-        if not flow_id:
-            continue
-        try:
-            index_data = extract_index(db, flow_data, session_id)
-            req = flow_data.get("request") or {}
-            res = flow_data.get("response") or {}
-            req_body, req_ref = db._process_body(
-                flow_id,
-                session_id,
-                (req.get("postData") or {}).get("text", ""),
-                "request",
-            )
-            res_body, res_ref = db._process_body(
-                flow_id,
-                session_id,
-                (res.get("content") or {}).get("text", ""),
-                "response",
-            )
-            detail_json = build_flow_data_clean(flow_data, req_ref, res_ref)
-            prepared.append((flow_id, index_data, detail_json, req_body, req_ref, res_body, res_ref))
-        except Exception as e:
-            db.logger.warning(f"store_flows_batch: skipping flow {flow_id}: {e}")
-            errors += 1
-
-    for batch_start in range(0, len(prepared), batch_size):
-        batch = prepared[batch_start : batch_start + batch_size]
-        with db._lock:
-            conn = db._get_conn()
-            try:
-                for flow_id, index_data, detail_json, req_body, req_ref, res_body, res_ref in batch:
-                    insert_flow_rows(
-                        db,
-                        conn,
-                        flow_id,
-                        session_id,
-                        index_data,
-                        detail_json,
-                        req_body,
-                        req_ref,
-                        res_body,
-                        res_ref,
-                    )
-                conn.commit()
-                stored += len(batch)
-                db._last_write_ts = time.time()
-            except Exception as e:
-                conn.rollback()
-                db.logger.error(
-                    f"store_flows_batch: batch commit failed at offset "
-                    f"{batch_start}: {e}"
-                )
-                errors += len(batch)
+    for batch_start in range(0, len(flows), batch_size):
+        batch = flows[batch_start : batch_start + batch_size]
+        conn = db._get_conn()
+        with _preparing_write(db, session_id) as (_, pending):
+            prepared = [_prepare_flow(db, item, session_id) for item in batch]
+            with db._lock, conn:
+                if db._pending_writes.get(session_id) is not pending:
+                    raise RuntimeError("Session cleared during import")
+                # Resolve collisions at insert time, including rows committed
+                # while this batch was being compressed.
+                for item, row in zip(batch, prepared):
+                    original_id, _, index, _, req_body, req_ref, res_body, res_ref = row
+                    flow_id = _allocate_import_flow_id(conn, original_id)
+                    if flow_id != original_id:
+                        _remap_import_flow_id(item, original_id, flow_id)
+                        index["id"] = flow_id
+                        detail = build_flow_data_clean(item, req_ref, res_ref)
+                        row = (flow_id, session_id, index, detail, req_body, req_ref, res_body, res_ref)
+                    insert_flow_rows(db, conn, *row, replace=False)
+            stored += len(batch)
+            db._last_write_ts = time.time()
 
     if stored > 0:
         with db._lock:
@@ -272,8 +281,7 @@ def store_flows_batch(db, flows: List[Dict], session_id: str, batch_size: int = 
     elapsed_ms = (time.time() - t0) * 1000
     db.logger.info(
         f"store_flows_batch: {stored} flows stored in {elapsed_ms:.0f}ms "
-        f"({len(flows)} total, {errors} errors, "
-        f"batch_size={batch_size})"
+        f"({len(flows)} total, batch_size={batch_size})"
     )
     return stored
 
@@ -482,4 +490,5 @@ def get_detail(db, flow_id: str) -> Optional[Dict]:
 
         return flow_data
 
-    return db._execute_with_retry("get_detail", _query)
+    with db._lock:
+        return db._execute_with_retry("get_detail", _query)

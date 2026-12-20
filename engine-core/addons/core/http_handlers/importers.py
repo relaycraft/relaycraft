@@ -11,6 +11,15 @@ from ..flowdb import (
 from ..har_converters import normalize_har_entries
 
 
+def _mark_import_error(monitor: Any, session_id: Any, error: Exception) -> None:
+    if not session_id:
+        return
+    try:
+        update_session_import_status(monitor.db, session_id, "error", str(error))
+    except Exception as inner_error:
+        monitor.logger.debug(f"Failed to update session error status: {inner_error}")
+
+
 def _handle_import_session(monitor: Any, flow: Any, Response: Any) -> None:
     try:
         from datetime import datetime
@@ -23,7 +32,7 @@ def _handle_import_session(monitor: Any, flow: Any, Response: Any) -> None:
                 flows = data
                 session_name = f"Imported Session ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})"
                 session_description = ""
-                session_metadata = {"type": "session_import"}
+                session_metadata = {"type": "session_import", "status": "importing"}
                 session_created_at = None
             else:
                 flows = data.get("flows", [])
@@ -31,6 +40,7 @@ def _handle_import_session(monitor: Any, flow: Any, Response: Any) -> None:
                 session_description = data.get("description") or ""
                 session_metadata = data.get("metadata") or {}
                 session_metadata["type"] = "session_import"
+                session_metadata["status"] = "importing"
                 metadata_created = (session_metadata or {}).get("createdAt")
                 session_created_at = metadata_created / 1000.0 if metadata_created else None
 
@@ -56,8 +66,11 @@ def _handle_import_session(monitor: Any, flow: Any, Response: Any) -> None:
                 created_at=session_created_at,
             )
 
-            store_flows_batch(monitor.db, flows, session_id=session_id)
+            stored = store_flows_batch(monitor.db, flows, session_id=session_id)
+            if stored != len(flows):
+                raise RuntimeError(f"Import incomplete: stored {stored} of {len(flows)} flows")
             update_session_flow_count(monitor.db, session_id)
+            update_session_import_status(monitor.db, session_id, "ready")
 
             indices = monitor._build_session_indices(flows)
             json_str = json.dumps({"session_id": session_id, "indices": indices}, ensure_ascii=False)
@@ -71,6 +84,7 @@ def _handle_import_session(monitor: Any, flow: Any, Response: Any) -> None:
     except Exception as e:
         tb = traceback.format_exc()
         monitor.logger.error(f"Import session error: {tb}")
+        _mark_import_error(monitor, locals().get("session_id"), e)
         flow.response = Response.make(500, str(e).encode("utf-8"), {"Access-Control-Allow-Origin": "*"})
 
 
@@ -157,6 +171,7 @@ def _handle_import_session_file(monitor: Any, flow: Any, Response: Any) -> None:
                         batch = []
                         batch_size = 500
                         count = 0
+                        stored_count = 0
 
                         for item in flows_stream:
                             if not item.get("msg_ts"):
@@ -175,13 +190,21 @@ def _handle_import_session_file(monitor: Any, flow: Any, Response: Any) -> None:
                             count += 1
 
                             if len(batch) >= batch_size:
-                                store_flows_batch(monitor.db, batch, session_id=session_id)
+                                stored_count += store_flows_batch(
+                                    monitor.db, batch, session_id=session_id
+                                )
                                 batch = []
                                 time.sleep(0.01)
 
                         if batch:
-                            store_flows_batch(monitor.db, batch, session_id=session_id)
+                            stored_count += store_flows_batch(
+                                monitor.db, batch, session_id=session_id
+                            )
 
+                        if stored_count != count:
+                            raise RuntimeError(
+                                f"Import incomplete: stored {stored_count} of {count} flows"
+                            )
                         update_session_flow_count(monitor.db, session_id)
                         update_session_import_status(monitor.db, session_id, "ready")
 
@@ -221,13 +244,14 @@ def _handle_import_har(monitor: Any, flow: Any, Response: Any) -> None:
                 monitor.db,
                 name=f"Imported HAR ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
                 description="",
-                metadata={"type": "har_import"},
+                metadata={"type": "har_import", "status": "importing"},
                 is_active=False,
             )
 
             flows, indices = normalize_har_entries(entries)
             store_flows_batch(monitor.db, flows, session_id=session_id)
             update_session_flow_count(monitor.db, session_id)
+            update_session_import_status(monitor.db, session_id, "ready")
 
             json_str = json.dumps({"session_id": session_id, "indices": indices}, ensure_ascii=False)
             flow.response = Response.make(
@@ -240,6 +264,7 @@ def _handle_import_har(monitor: Any, flow: Any, Response: Any) -> None:
     except Exception as e:
         tb = traceback.format_exc()
         monitor.logger.error(f"Import HAR error: {tb}")
+        _mark_import_error(monitor, locals().get("session_id"), e)
         flow.response = Response.make(500, str(e).encode("utf-8"), {"Access-Control-Allow-Origin": "*"})
 
 
