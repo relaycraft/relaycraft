@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.8.0](https://github.com/relaycraft/relaycraft/compare/v1.7.1...v1.8.0) (2026-12-20)
+
+### What's new
+
+- Traffic search shows how many loaded requests were checked. If a search fails, you can retry it. Requests with unavailable bodies no longer count as proof that a term is absent.
+- Interrupted imports keep the requests already saved. The session list shows which imports are incomplete.
+- Request and response details flag unavailable bodies. RelayCraft warns before you reuse incomplete data and prevents replaying a storage placeholder as a request body.
+
+### Performance and reliability
+
+- Large sessions use indexed reads for incremental polling. Browsing history keeps live capture and breakpoint handling running independently.
+- Session summaries refresh less often when the switcher is closed. Repeated detail requests share a read, and late responses no longer restore a cleared selection.
+- Importing the same file again preserves the original capture. Separate request and response files prevent large bodies from overwriting each other, and stream updates retain earlier SSE events.
+- HAR and RelayCraft exports read stored bodies in batches. If required data is missing or writing fails, the previous export stays intact.
+
+### Search scope and upgrade notes
+
+- History opens the first 5,000 requests. Header and body filters check up to 5,000 loaded candidates using literal text. Body search skips external files.
+- Before downgrading, quit RelayCraft and back up the entire `traffic` directory. Earlier versions can delete newly imported requests based on their original age. Content already overwritten by an earlier version cannot be recovered.
+
 ## [1.7.1](https://github.com/relaycraft/relaycraft/compare/v1.6.2...v1.7.1) (2026-11-15)
 
 Includes everything intended for 1.7.0 (tag build failed on Tauri plugin
