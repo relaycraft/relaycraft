@@ -1,10 +1,10 @@
-mitmproxy==12.3.1
+mitmproxy==12.3.2
 websockets==17.4
-jsonpath-ng==1.16.0
+jsonpath-ng==1.18.0
 h11==0.16.0
 requests==2.34.2
 pyinstaller==6.22.3
 beautifulsoup4==4.15.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 ijson==3.6.0
 psutil==7.2.2
